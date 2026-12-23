@@ -1,0 +1,644 @@
+import { describe, expect, test } from "bun:test";
+import {
+  COMMAND_KBDS,
+  buildCommands,
+  createFolderCommands,
+  createGlobalCommands,
+  createInspectorCommands,
+  createSelectedCommands,
+  type CommandActions,
+  type CommandState,
+} from "../src/client/commands";
+import { filterCommandGroups } from "../src/client/components/CommandPalette";
+import type { DirListing, FsEntry } from "../src/shared/types";
+
+function makeEntry(path: string, overrides: Partial<FsEntry> = {}): FsEntry {
+  const name = path === "/" ? "/" : path.slice(path.lastIndexOf("/") + 1);
+  return {
+    name,
+    path,
+    kind: "file",
+    size: 10,
+    mtimeMs: 1000,
+    mode: 0o644,
+    isHidden: name.startsWith("."),
+    ...overrides,
+  };
+}
+
+function makeDir(path: string, entries: FsEntry[] = [], error?: string): DirListing {
+  const name = path === "/" ? "/" : path.slice(path.lastIndexOf("/") + 1);
+  const parent = path === "/" ? null : path.slice(0, path.lastIndexOf("/")) || "/";
+  return { path, name, parent, entries, error };
+}
+
+function makeRecorder() {
+  const calls: [string, ...unknown[]][] = [];
+  const actions: CommandActions = {
+    select: (entry, colIdx, mode) => calls.push(["select", entry.path, colIdx, mode]),
+    openDialog: (action) => calls.push(["openDialog", action]),
+    duplicate: (entries) => calls.push(["duplicate", entries.map((e) => e.path)]),
+    compress: (entries) => calls.push(["compress", entries.map((e) => e.path)]),
+    unzip: (entries) => calls.push(["unzip", entries.map((e) => e.path)]),
+    requestUpload: (dirPath) => calls.push(["requestUpload", dirPath]),
+    inspectFolder: (dirPath) => calls.push(["inspectFolder", dirPath]),
+    toggleFavorites: (paths, add) => calls.push(["toggleFavorites", paths, add]),
+    toggleClipbox: (entries, add) => calls.push(["toggleClipbox", entries.map((e) => e.path), add]),
+    applyClipbox: (mode, destDir) => calls.push(["applyClipbox", mode, destDir]),
+    openSearch: (dirPath) => calls.push(["openSearch", dirPath]),
+    navigate: (path) => calls.push(["navigate", path]),
+    refresh: () => calls.push(["refresh"]),
+    setShowHidden: (updater) =>
+      calls.push(["setShowHidden", typeof updater === "function" ? updater(true) : updater]),
+    setSortBy: (sort) => calls.push(["setSortBy", sort]),
+    setSortDir: (dir) => calls.push(["setSortDir", dir]),
+    clearFilter: () => calls.push(["clearFilter"]),
+    closeInspector: () => calls.push(["closeInspector"]),
+    clearSelection: () => calls.push(["clearSelection"]),
+    openFavorites: () => calls.push(["openFavorites"]),
+    openClipbox: () => calls.push(["openClipbox"]),
+    openActivities: () => calls.push(["openActivities"]),
+    clearClipbox: () => calls.push(["clearClipbox"]),
+    copy: (text, label) => calls.push(["copy", text, label]),
+    download: (url) => calls.push(["download", url]),
+    downloadArchive: (paths) => calls.push(["downloadArchive", paths]),
+  };
+  return { calls, actions };
+}
+
+function makeState(overrides: Partial<CommandState> = {}): CommandState {
+  return {
+    activeColumn: undefined,
+    activeColIdx: -1,
+    batchSelectedEntries: [],
+    favoritePaths: new Set(),
+    clipboxPaths: new Set(),
+    clipboxCount: 0,
+    showHidden: true,
+    sortDir: "asc",
+    filter: "",
+    inspectFolder: null,
+    focused: null,
+    selectedPaths: [],
+    ...overrides,
+  };
+}
+
+describe("command registry", () => {
+  test("combines global and selected scopes with unique IDs and dispatches run()", () => {
+    const { calls, actions } = makeRecorder();
+    const file = makeEntry("/src/app.ts");
+    const sub = makeEntry("/src/sub", { kind: "dir" });
+    const col = makeDir("/src", [sub, file]);
+
+    const commands = buildCommands(
+      makeState({
+        activeColumn: col,
+        activeColIdx: 1,
+        batchSelectedEntries: [file],
+        favoritePaths: new Set(["/src/app.ts"]),
+        clipboxPaths: new Set(["/other/data.txt"]),
+        clipboxCount: 1,
+        focused: file,
+        selectedPaths: [file.path],
+      }),
+      actions,
+    );
+
+    expect(commands.all.length).toBe(
+      commands.selected.length + commands.focused.length + commands.global.length,
+    );
+    expect(commands.selected.every((c) => c.scope === "selected")).toBe(true);
+    expect(commands.focused).toEqual([]);
+    expect(commands.global.every((c) => c.scope === "global")).toBe(true);
+
+    const ids = commands.all.map((c) => c.id);
+    expect(new Set(ids).size).toBe(ids.length);
+
+    expect(commands.byId.get("global.search")?.kbd).toBe(COMMAND_KBDS.search);
+    expect(commands.byId.get("global.toggle-hidden")?.kbd).toBe("⌘.");
+    expect(commands.byId.get("global.upload")?.immediate).toBe(true);
+    expect(commands.byId.get("selected.delete")?.kbd).toBe(COMMAND_KBDS.delete);
+
+    expect(commands.run("global.search")).toBe(true);
+    expect(commands.run("selected.delete")).toBe(true);
+    expect(commands.run("selected.download")).toBe(true);
+    expect(commands.run("global.download-folder")).toBe(true);
+    expect(commands.run("selected.copy-path")).toBe(true);
+    expect(commands.run("global.copy-folder-path")).toBe(true);
+    expect(commands.run("nonexistent.id")).toBe(false);
+
+    expect(calls).toEqual([
+      ["openSearch", "/src"],
+      ["openDialog", { kind: "delete", entries: [file] }],
+      ["download", "/api/file?path=%2Fsrc%2Fapp.ts&download=1"],
+      ["downloadArchive", ["/src"]],
+      ["copy", "/src/app.ts", "path"],
+      ["copy", "/src", "path"],
+    ]);
+  });
+
+  test("routes folder/batch downloads via downloadArchive and shows Open Activities when active", () => {
+    const { calls, actions } = makeRecorder();
+    const a = makeEntry("/dir/a.txt");
+    const b = makeEntry("/dir/b.txt");
+    const sub = makeEntry("/dir/sub", { kind: "dir" });
+    const col = makeDir("/dir", [sub, a, b]);
+
+    const batchCmds = createSelectedCommands(
+      [a, b],
+      0,
+      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      actions,
+    );
+    batchCmds.find((c) => c.id === "selected.download")?.run();
+
+    const dirCmds = createSelectedCommands(
+      [sub],
+      0,
+      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      actions,
+    );
+    dirCmds.find((c) => c.id === "selected.download")?.run();
+
+    const noneActive = createGlobalCommands(
+      makeState({ activeColumn: col, activitiesCount: 0 }),
+      actions,
+    );
+    expect(noneActive.some((c) => c.id === "global.open-activities")).toBe(false);
+
+    const withActive = createGlobalCommands(
+      makeState({ activeColumn: col, activitiesCount: 2 }),
+      actions,
+    );
+    const openAct = withActive.find((c) => c.id === "global.open-activities");
+    expect(openAct?.hint).toBe("2");
+    openAct?.run();
+
+    expect(calls).toEqual([
+      ["downloadArchive", ["/dir/a.txt", "/dir/b.txt"]],
+      ["downloadArchive", ["/dir/sub"]],
+      ["openActivities"],
+    ]);
+  });
+
+  test("exposes Compress to zip for valid entries and Unzip only when all selected entries are zip files", () => {
+    const { calls, actions } = makeRecorder();
+    const txt = makeEntry("/dir/a.txt");
+    const z1 = makeEntry("/dir/one.zip");
+    const z2 = makeEntry("/dir/two.ZIP");
+    const zipLink = makeEntry("/dir/link.zip", { kind: "symlink", targetKind: "file" });
+    const zipDir = makeEntry("/dir/folder.zip", { kind: "dir" });
+    const brokenZip = makeEntry("/dir/broken.zip", { kind: "symlink", broken: true });
+
+    const singleZip = createSelectedCommands(
+      [z1],
+      0,
+      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      actions,
+    );
+    expect(singleZip.find((c) => c.id === "selected.compress")?.label).toBe("Compress to zip");
+    expect(singleZip.find((c) => c.id === "selected.unzip")?.label).toBe("Unzip");
+    singleZip.find((c) => c.id === "selected.compress")?.run();
+    singleZip.find((c) => c.id === "selected.unzip")?.run();
+
+    const multiZip = createSelectedCommands(
+      [z1, z2, zipLink],
+      0,
+      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      actions,
+    );
+    expect(multiZip.some((c) => c.id === "selected.unzip")).toBe(true);
+    multiZip.find((c) => c.id === "selected.unzip")?.run();
+
+    const mixed = createSelectedCommands(
+      [z1, txt],
+      0,
+      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      actions,
+    );
+    expect(mixed.some((c) => c.id === "selected.compress")).toBe(true);
+    expect(mixed.some((c) => c.id === "selected.unzip")).toBe(false);
+
+    const dirNamedZip = createSelectedCommands(
+      [zipDir],
+      0,
+      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      actions,
+    );
+    expect(dirNamedZip.some((c) => c.id === "selected.compress")).toBe(true);
+    expect(dirNamedZip.some((c) => c.id === "selected.unzip")).toBe(false);
+
+    const broken = createSelectedCommands(
+      [brokenZip],
+      0,
+      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      actions,
+    );
+    expect(broken.some((c) => c.id === "selected.compress")).toBe(false);
+    expect(broken.some((c) => c.id === "selected.unzip")).toBe(false);
+
+    expect(calls).toEqual([
+      ["compress", ["/dir/one.zip"]],
+      ["unzip", ["/dir/one.zip"]],
+      ["unzip", ["/dir/one.zip", "/dir/two.ZIP", "/dir/link.zip"]],
+    ]);
+  });
+
+  test("handles empty selection, batch multi-select, and broken symlinks", () => {
+    const { calls, actions } = makeRecorder();
+    const a = makeEntry("/dir/a.txt");
+    const b = makeEntry("/dir/b.txt");
+    const broken = makeEntry("/dir/link", { kind: "symlink", broken: true });
+
+    expect(
+      createSelectedCommands([], 0, { favoritePaths: new Set(), clipboxPaths: new Set() }, actions),
+    ).toEqual([]);
+
+    const batchCmds = createSelectedCommands(
+      [a, b],
+      0,
+      {
+        favoritePaths: new Set([a.path, b.path]),
+        clipboxPaths: new Set([a.path]),
+      },
+      actions,
+    );
+    const batchIds = batchCmds.map((c) => c.id);
+    expect(batchIds).not.toContain("selected.open");
+    expect(batchIds).not.toContain("selected.info");
+    expect(batchIds).not.toContain("selected.rename");
+    expect(batchCmds.find((c) => c.id === "selected.toggle-favorites")?.label).toBe(
+      "Remove 2 from Favorites",
+    );
+    expect(batchCmds.find((c) => c.id === "selected.toggle-clipbox")?.label).toBe(
+      "Add 2 to Clipbox",
+    );
+    expect(batchCmds.find((c) => c.id === "selected.download")?.label).toBe("Download 2 as .zip");
+    expect(batchCmds.find((c) => c.id === "selected.delete")?.label).toBe("Delete 2 items");
+
+    batchCmds.find((c) => c.id === "selected.copy-path")?.run();
+    expect(calls[0]).toEqual(["copy", "/dir/a.txt\n/dir/b.txt", "paths"]);
+
+    const brokenCmds = createSelectedCommands(
+      [broken],
+      0,
+      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      actions,
+    );
+    expect(brokenCmds.some((c) => c.id === "selected.download")).toBe(false);
+    expect(brokenCmds.some((c) => c.id === "selected.copy-clipbox-here")).toBe(false);
+  });
+
+  test("guards root directory, folder errors, clipbox destinations, and redundant open", () => {
+    const { actions } = makeRecorder();
+    const root = makeDir("/");
+    const rootEntry = makeEntry("/", { kind: "dir" });
+
+    const rootGlobal = createGlobalCommands(
+      makeState({
+        activeColumn: root,
+        clipboxPaths: new Set(["/a/file.txt"]),
+        clipboxCount: 1,
+        showHidden: false,
+        sortDir: "desc",
+        filter: "foo",
+        inspectFolder: rootEntry,
+        focused: makeEntry("/a"),
+        selectedPaths: [],
+      }),
+      actions,
+    );
+    const rootIds = rootGlobal.map((c) => c.id);
+    expect(rootIds).not.toContain("global.download-folder");
+    expect(rootIds).not.toContain("global.go-root");
+    expect(rootIds).not.toContain("global.folder-info");
+    expect(rootIds).toContain("global.close-inspector");
+    expect(rootIds).toContain("global.clear-filter");
+    expect(rootIds).toContain("global.clear-selection");
+    expect(rootIds).toContain("global.copy-clipbox-here");
+    expect(rootIds).toContain("global.move-clipbox-here");
+
+    const errCol = makeDir("/locked", [], "Permission denied");
+    const errGlobal = createFolderCommands(
+      errCol,
+      { favoritePaths: new Set(), clipboxPaths: new Set(["/a/file.txt"]) },
+      actions,
+    );
+    expect(errGlobal.some((c) => c.id === "global.toggle-favorite-folder")).toBe(false);
+    expect(errGlobal.some((c) => c.id === "global.copy-clipbox-here")).toBe(false);
+    expect(errGlobal.some((c) => c.id === "global.refresh")).toBe(false);
+
+    const file = makeEntry("/src/a.ts");
+    const paletteCmds = buildCommands(
+      makeState({
+        activeColumn: makeDir("/src", [file]),
+        activeColIdx: 1,
+        batchSelectedEntries: [file],
+        focused: file,
+        selectedPaths: [file.path],
+      }),
+      actions,
+    );
+    expect(paletteCmds.selected.some((c) => c.id === "selected.open")).toBe(false);
+
+    const menuCmds = createSelectedCommands(
+      [file],
+      1,
+      {
+        favoritePaths: new Set(),
+        clipboxPaths: new Set(),
+        includeRedundantOpen: true,
+      },
+      actions,
+    );
+    expect(menuCmds.some((c) => c.id === "selected.open")).toBe(true);
+  });
+
+  test("builds Selected, Focused, Global palette groups, hides empty groups, and preserves titles when filtering", () => {
+    const { actions } = makeRecorder();
+    const file = makeEntry("/src/app.ts");
+    const sub = makeEntry("/src/sub", { kind: "dir" });
+    const col = makeDir("/src", [sub, file]);
+
+    // Multi-select + focused dir -> Selected, then Focused, then Global
+    const multiState = makeState({
+      activeColumn: col,
+      activeColIdx: 1,
+      nextColumnPath: "/src/sub",
+      batchSelectedEntries: [file, sub],
+      focused: sub,
+      selectedPaths: [file.path, sub.path],
+    });
+    const multiCmds = buildCommands(multiState, actions);
+    expect(multiCmds.all.length).toBe(
+      multiCmds.selected.length + multiCmds.focused.length + multiCmds.global.length,
+    );
+    expect(new Set(multiCmds.all.map((c) => c.id)).size).toBe(multiCmds.all.length);
+    expect(multiCmds.focused.every((c) => c.scope === "focused")).toBe(true);
+    expect(multiCmds.byId.get("focused.info")?.label).toBe("Focused Folder Info");
+    expect(multiCmds.byId.get("focused.open")).toBeUndefined();
+    expect(multiCmds.byId.get("focused.delete")?.kbd).toBeUndefined();
+
+    const multiGroups = multiCmds.groups;
+    expect(multiGroups.map((g) => g.id)).toEqual(["selected", "focused", "global"]);
+    expect(multiGroups.map((g) => g.label)).toEqual([
+      "Selected · 2 items",
+      "Focused · sub",
+      "Global · src",
+    ]);
+
+    // Filtering keeps group titles and order, and hides groups with no matches
+    const copyFiltered = filterCommandGroups(multiGroups, "copy path");
+    expect(copyFiltered.map((g) => [g.id, g.label])).toEqual([
+      ["selected", "Selected · 2 items"],
+      ["focused", "Focused · sub"],
+      ["global", "Global · src"],
+    ]);
+    expect(copyFiltered[0]!.items.map((c) => c.id)).toEqual(["selected.copy-path"]);
+    expect(copyFiltered[1]!.items.map((c) => c.id)).toEqual(["focused.copy-path"]);
+    expect(copyFiltered[2]!.items.map((c) => c.id)).toEqual(["global.copy-folder-path"]);
+
+    const renameFiltered = filterCommandGroups(multiGroups, "rename");
+    expect(renameFiltered.map((g) => [g.id, g.label])).toEqual([["focused", "Focused · sub"]]);
+    expect(renameFiltered[0]!.items.map((c) => c.id)).toEqual(["focused.rename"]);
+
+    const refreshFiltered = filterCommandGroups(multiGroups, "refresh");
+    expect(refreshFiltered.map((g) => [g.id, g.label])).toEqual([["global", "Global · src"]]);
+
+    expect(filterCommandGroups(multiGroups, "no-such-command")).toEqual([]);
+    expect(filterCommandGroups(multiGroups, "   ").map((g) => g.id)).toEqual([
+      "selected",
+      "focused",
+      "global",
+    ]);
+    expect(filterCommandGroups(multiGroups, "a", 2).flatMap((g) => g.items).length).toBe(2);
+
+    // Deselected focused item -> Selected hidden, Focused + Global shown
+    const focusedOnlyGroups = buildCommands(
+      makeState({
+        activeColumn: col,
+        activeColIdx: 1,
+        batchSelectedEntries: [],
+        focused: file,
+        selectedPaths: [],
+      }),
+      actions,
+    ).groups;
+    expect(focusedOnlyGroups.map((g) => [g.id, g.label])).toEqual([
+      ["focused", "Focused · app.ts"],
+      ["global", "Global · src"],
+    ]);
+
+    // Detached single selection -> both Selected and Focused shown
+    const detachedGroups = buildCommands(
+      makeState({
+        activeColumn: col,
+        activeColIdx: 1,
+        batchSelectedEntries: [file],
+        focused: sub,
+        selectedPaths: [file.path],
+      }),
+      actions,
+    ).groups;
+    expect(detachedGroups.map((g) => [g.id, g.label])).toEqual([
+      ["selected", "Selected · app.ts"],
+      ["focused", "Focused · sub"],
+      ["global", "Global · src"],
+    ]);
+
+    // Empty group passed directly is hidden even without a search query
+    expect(
+      filterCommandGroups([{ id: "empty", label: "Empty", items: [] }, ...multiGroups], "").map(
+        (g) => g.id,
+      ),
+    ).toEqual(["selected", "focused", "global"]);
+
+    // Root / null focus -> Selected and Focused hidden
+    const rootFocusedCmds = buildCommands(
+      makeState({
+        activeColumn: makeDir("/"),
+        activeColIdx: 0,
+        focused: makeEntry("/", { kind: "dir" }),
+      }),
+      actions,
+    );
+    expect(rootFocusedCmds.focused).toEqual([]);
+    expect(rootFocusedCmds.groups.map((g) => [g.id, g.label])).toEqual([["global", "Global · /"]]);
+
+    const globalOnlyGroups = buildCommands(
+      makeState({
+        activeColumn: makeDir("/"),
+        activeColIdx: 0,
+        focused: null,
+      }),
+      actions,
+    ).groups;
+    expect(globalOnlyGroups.map((g) => [g.id, g.label])).toEqual([["global", "Global · /"]]);
+  });
+
+  test("createInspectorCommands mirrors item context menu minus info/preview and redundant open", () => {
+    const { actions } = makeRecorder();
+    const file = makeEntry("/boot/vmlinuz");
+    const efi = makeEntry("/boot/efi", { kind: "dir" });
+    const grub = makeEntry("/boot/grub", { kind: "dir" });
+    const rootEntry = makeEntry("/", { kind: "dir" });
+    const rootCol = makeDir("/", [makeEntry("/boot", { kind: "dir" })]);
+    const bootCol = makeDir("/boot", [efi, grub, file]);
+    const efiCol = makeDir("/boot/efi");
+    const opts = { favoritePaths: new Set<string>(), clipboxPaths: new Set<string>() };
+
+    // File: excludes Preview (selected.open), keeps Download/Copy Path/Delete/etc.
+    const fileCmds = createInspectorCommands(file, [rootCol, bootCol], opts, actions);
+    const expectedFileIds = createSelectedCommands(
+      [file],
+      1,
+      { ...opts, includeRedundantOpen: true },
+      actions,
+    )
+      .filter((c) => c.id !== "selected.open")
+      .map((c) => c.id);
+    expect(fileCmds.map((c) => c.id)).toEqual(expectedFileIds);
+
+    // Open folder: excludes both Info and Open
+    const openDirCmds = createInspectorCommands(efi, [rootCol, bootCol, efiCol], opts, actions);
+    expect(openDirCmds.map((c) => c.id)).not.toContain("selected.info");
+    expect(openDirCmds.map((c) => c.id)).not.toContain("selected.open");
+    expect(openDirCmds.map((c) => c.id)).toContain("selected.download");
+    expect(openDirCmds.map((c) => c.id)).toContain("selected.copy-path");
+
+    // Closed folder: excludes Info, keeps Open so user can open it from its Info card
+    const closedDirCmds = createInspectorCommands(grub, [rootCol, bootCol, efiCol], opts, actions);
+    expect(closedDirCmds.map((c) => c.id)).not.toContain("selected.info");
+    expect(closedDirCmds.map((c) => c.id)).toContain("selected.open");
+
+    // Root folder: uses folder commands minus Folder Info
+    const rootCmds = createInspectorCommands(rootEntry, [rootCol, bootCol], opts, actions);
+    expect(rootCmds.map((c) => c.id)).not.toContain("global.folder-info");
+    expect(rootCmds.map((c) => c.id)).toContain("global.new-folder");
+    expect(rootCmds.map((c) => c.id)).toContain("global.copy-folder-path");
+  });
+
+  test("exposes every favorite as a command in the Favorites palette group", () => {
+    const { calls, actions } = makeRecorder();
+    const zackEntry = makeEntry("/home/zack", { kind: "dir" });
+    const rootEntry = makeEntry("/", { kind: "dir" });
+    const notesEntry = makeEntry("/home/zack/notes.md");
+
+    const cmds = buildCommands(
+      makeState({
+        activeColumn: makeDir("/tmp"),
+        activeColIdx: 0,
+        favorites: [
+          { path: "/home/zack/notes.md", name: "notes.md", entry: notesEntry },
+          { path: "/home/zack", name: "zack", entry: zackEntry },
+          { path: "/", name: "/", entry: rootEntry },
+          { path: "/missing/file", name: "file", entry: null },
+        ],
+        favoritePaths: new Set(["/home/zack/notes.md", "/home/zack", "/", "/missing/file"]),
+      }),
+      actions,
+    );
+
+    const favGroup = cmds.groups.find((g) => g.id === "favorites");
+    expect(favGroup?.label).toBe("Favorites");
+    expect(favGroup?.items.map((c) => c.label)).toEqual(["notes.md", "zack", "/", "file"]);
+    expect(favGroup?.items.map((c) => c.hint)).toEqual([
+      "/home/zack",
+      "/home",
+      undefined,
+      "/missing",
+    ]);
+    expect(favGroup?.items[3]?.danger).toBe(true);
+
+    // Direct label match "zack" ranks ahead of path-keyword match "/home/zack/notes.md"
+    const filtered = filterCommandGroups(cmds.groups, "zack");
+    expect(filtered.map((g) => g.id)).toEqual(["favorites"]);
+    expect(filtered[0]?.items.map((c) => c.label)).toEqual(["zack", "notes.md"]);
+
+    expect(cmds.run("favorite:/home/zack")).toBe(true);
+    expect(cmds.run("favorite:/home/zack/notes.md")).toBe(true);
+    expect(calls).toEqual([
+      ["navigate", "/home/zack"],
+      ["navigate", "/home/zack/notes.md"],
+    ]);
+  });
+
+  test("scopes download URLs in selected and inspector menus and gates server commands by state", () => {
+    const { calls, actions } = makeRecorder();
+    const switchCalls: string[] = [];
+    let reconnects = 0;
+    const file = makeEntry("/srv/data.txt");
+    const srvCol = makeDir("/srv", [file]);
+    const servers = [
+      { id: "local", name: "Local", kind: "local" as const, status: "connected" as const },
+      {
+        id: "prod",
+        name: "Prod",
+        kind: "ssh" as const,
+        ssh: "zack@203.0.113.10",
+        status: "error" as const,
+        error: "Connection lost",
+      },
+    ];
+    const wiredActions: CommandActions = {
+      ...actions,
+      switchServer: (id) => switchCalls.push(id),
+      reconnectServer: () => {
+        reconnects += 1;
+      },
+    };
+
+    const cmds = buildCommands(
+      makeState({
+        serverId: "prod",
+        servers,
+        activeColumn: srvCol,
+        activeColIdx: 0,
+        batchSelectedEntries: [file],
+      }),
+      wiredActions,
+    );
+
+    expect(cmds.run("selected.download")).toBe(true);
+    expect(cmds.run("global.reconnect-server")).toBe(true);
+    expect(cmds.run("global.switch-server:local")).toBe(true);
+    expect(cmds.byId.has("global.switch-server:prod")).toBe(false);
+    expect(reconnects).toBe(1);
+    expect(switchCalls).toEqual(["local"]);
+
+    const inspectorCmds = createInspectorCommands(
+      file,
+      [srvCol],
+      { serverId: "prod", favoritePaths: new Set(), clipboxPaths: new Set() },
+      wiredActions,
+    );
+    void inspectorCmds.find((c) => c.id === "selected.download")?.run();
+    expect(calls).toEqual([
+      ["download", "/api/s/prod/file?path=%2Fsrv%2Fdata.txt&download=1"],
+      ["download", "/api/s/prod/file?path=%2Fsrv%2Fdata.txt&download=1"],
+    ]);
+
+    const connectedCmds = buildCommands(
+      makeState({
+        serverId: "prod",
+        servers: [servers[0]!, { ...servers[1]!, status: "connected", error: undefined }],
+        activeColumn: srvCol,
+        activeColIdx: 0,
+      }),
+      wiredActions,
+    );
+    expect(connectedCmds.byId.has("global.reconnect-server")).toBe(false);
+
+    const disconnectedCmds = buildCommands(
+      makeState({
+        serverId: "prod",
+        servers: [servers[0]!, { ...servers[1]!, status: "disconnected", error: undefined }],
+        activeColumn: srvCol,
+        activeColIdx: 0,
+      }),
+      wiredActions,
+    );
+    expect(disconnectedCmds.byId.has("global.reconnect-server")).toBe(true);
+  });
+});

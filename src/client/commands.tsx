@@ -1,0 +1,1053 @@
+import {
+  Fragment,
+  useCallback,
+  useMemo,
+  useRef,
+  type ComponentType,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
+import {
+  IconArchiveExport,
+  IconArrowRight,
+  IconBox,
+  IconBoxMinus,
+  IconBoxPlus,
+  IconChartActivity,
+  IconCircleInfo,
+  IconCloudUpload,
+  IconCopy,
+  IconDownload,
+  IconDuplicate,
+  IconEye,
+  IconEyeSlash,
+  IconFileAlert,
+  IconFilePlus,
+  IconFileZip,
+  IconFolder,
+  IconFolderDownload,
+  IconFolderPlus,
+  IconLaptop,
+  IconPencil,
+  IconRefresh,
+  IconSearchContent,
+  IconServer,
+  IconSortAlphaAscending,
+  IconSortArrows,
+  IconSortDateDescending,
+  IconSortNumDescending,
+  IconStar,
+  IconStarMinus,
+  IconStarPlus,
+  IconTrash,
+  IconX,
+  Text,
+  copyToClipboard,
+  toast,
+} from "vui";
+import {
+  LOCAL_SERVER_ID,
+  fileExtension,
+  fileUrl,
+  isDirEntry,
+  isFileEntry,
+  isServerDisconnected,
+  parentDir,
+  type DirListing,
+  type FavoriteEntry,
+  type FsEntry,
+  type ServerInfo,
+  type SortBy,
+  type SortDir,
+} from "../shared/types";
+import { canCopyClipboxTo, canMoveClipboxTo } from "./clipbox";
+import type { DialogAction } from "./components/ActionDialogs";
+import { EntryIcon } from "./fileIcon";
+import { triggerDownload } from "./hooks/useActivities";
+import type { SelectMode } from "./hooks/useColumns";
+
+export const COMMAND_KBDS = {
+  palette: "⌘K",
+  search: "⌘F",
+  toggleHidden: "⌘.",
+  delete: "⌫",
+  escape: "Esc",
+} as const;
+
+export type CommandScope = "global" | "focused" | "selected" | "favorite";
+
+export interface Command {
+  id: string;
+  scope: CommandScope;
+  section?: string;
+  label: string;
+  menuLabel?: string;
+  icon?: ReactNode;
+  hint?: ReactNode;
+  kbd?: string | readonly string[];
+  keywords?: string[];
+  danger?: boolean;
+  /** Runs synchronously on pick instead of waiting for palette close (e.g. file input click). */
+  immediate?: boolean;
+  run: () => void | Promise<unknown>;
+}
+
+export interface CommandGroup {
+  id: string;
+  label?: string;
+  items: Command[];
+}
+
+export interface CommandActions {
+  select: (entry: FsEntry, columnIndex: number, mode: SelectMode) => void;
+  openDialog: (action: DialogAction) => void;
+  duplicate: (entries: FsEntry[]) => void;
+  compress: (entries: FsEntry[]) => void;
+  unzip: (entries: FsEntry[]) => void;
+  requestUpload: (dirPath: string) => void;
+  inspectFolder: (dirPath: string) => void;
+  toggleFavorites: (paths: string[], add: boolean) => void;
+  toggleClipbox: (entries: FsEntry[], add: boolean) => void;
+  applyClipbox: (mode: "copy" | "move", destDir: string) => void;
+  openSearch: (dirPath: string) => void;
+  navigate: (path: string) => void;
+  refresh: () => void;
+  setShowHidden: (updater: SetStateAction<boolean>) => void;
+  setSortBy: (sort: SortBy) => void;
+  setSortDir: (dir: SortDir) => void;
+  clearFilter: () => void;
+  closeInspector: () => void;
+  clearSelection: () => void;
+  openFavorites: () => void;
+  openClipbox: () => void;
+  openActivities?: () => void;
+  clearClipbox: () => void;
+  switchServer?: (id: string) => void;
+  reconnectServer?: () => void;
+  copy?: (text: string, label: string) => void;
+  download?: (url: string) => void;
+  downloadArchive: (paths: string[]) => void;
+}
+
+export interface CommandState {
+  serverId?: string;
+  servers?: readonly ServerInfo[];
+  activeColumn?: DirListing;
+  activeColIdx: number;
+  nextColumnPath?: string;
+  batchSelectedEntries: readonly FsEntry[];
+  favorites?: readonly FavoriteEntry[];
+  favoritePaths: ReadonlySet<string>;
+  clipboxPaths: ReadonlySet<string>;
+  clipboxCount: number;
+  activitiesCount?: number;
+  showHidden: boolean;
+  sortDir: SortDir;
+  filter: string;
+  inspectFolder: FsEntry | null;
+  focused: FsEntry | null;
+  selectedPaths: readonly string[];
+}
+
+const EMPTY_GROUPS: CommandGroup[] = [];
+
+function toggleCollectionLabel(name: string, count: number, remove: boolean): string {
+  const action = remove ? "Remove" : "Add";
+  const prep = remove ? "from" : "to";
+  return count > 1 ? `${action} ${count} ${prep} ${name}` : `${action} ${prep} ${name}`;
+}
+
+function clipboxDestinationCommands(
+  destDir: string,
+  hint: string,
+  scope: CommandScope,
+  clipboxPaths: ReadonlySet<string>,
+  applyClipbox: CommandActions["applyClipbox"],
+): Command[] {
+  const out: Command[] = [];
+  if (canCopyClipboxTo(clipboxPaths, destDir)) {
+    out.push({
+      id: `${scope}.copy-clipbox-here`,
+      scope,
+      section: "clipbox",
+      label: "Copy Clipbox Here",
+      icon: <IconCopy size="xs" />,
+      hint,
+      keywords: ["paste", "clipbox", "copy"],
+      run: () => applyClipbox("copy", destDir),
+    });
+  }
+  if (canMoveClipboxTo(clipboxPaths, destDir)) {
+    out.push({
+      id: `${scope}.move-clipbox-here`,
+      scope,
+      section: "clipbox",
+      label: "Move Clipbox Here",
+      icon: <IconArrowRight size="xs" />,
+      hint,
+      keywords: ["paste", "clipbox", "move", "cut"],
+      run: () => applyClipbox("move", destDir),
+    });
+  }
+  return out;
+}
+
+export function createFolderCommands(
+  column: DirListing,
+  opts: {
+    favoritePaths: ReadonlySet<string>;
+    clipboxPaths: ReadonlySet<string>;
+    inspectingPath?: string | null;
+  },
+  actions: CommandActions,
+): Command[] {
+  const { favoritePaths, clipboxPaths, inspectingPath } = opts;
+  const copy = actions.copy ?? copyToClipboard;
+  const colFavorited = favoritePaths.has(column.path);
+  const colHint = column.name;
+
+  const commands: Command[] = [
+    {
+      id: "global.new-folder",
+      scope: "global",
+      section: "folder",
+      label: "New Folder",
+      icon: <IconFolderPlus size="xs" />,
+      hint: colHint,
+      keywords: ["mkdir", "create folder", "directory"],
+      run: () => actions.openDialog({ kind: "mkdir", dirPath: column.path }),
+    },
+    {
+      id: "global.new-file",
+      scope: "global",
+      section: "folder",
+      label: "New File",
+      icon: <IconFilePlus size="xs" />,
+      hint: colHint,
+      keywords: ["touch", "create file"],
+      run: () => actions.openDialog({ kind: "touch", dirPath: column.path }),
+    },
+    {
+      id: "global.upload",
+      scope: "global",
+      section: "folder",
+      label: "Upload Files",
+      icon: <IconCloudUpload size="xs" />,
+      hint: colHint,
+      keywords: ["import", "add files"],
+      immediate: true,
+      run: () => actions.requestUpload(column.path),
+    },
+    {
+      id: "global.search",
+      scope: "global",
+      section: "folder",
+      label: "Search in Folder",
+      menuLabel: "Search",
+      icon: <IconSearchContent size="xs" />,
+      hint: colHint,
+      kbd: COMMAND_KBDS.search,
+      keywords: ["find", "glob", "search", "/"],
+      run: () => actions.openSearch(column.path),
+    },
+  ];
+
+  if (inspectingPath !== column.path) {
+    commands.push({
+      id: "global.folder-info",
+      scope: "global",
+      section: "folder",
+      label: "Folder Info",
+      icon: <IconCircleInfo size="xs" />,
+      hint: colHint,
+      keywords: ["inspect", "metadata", "permissions", "stats"],
+      run: () => actions.inspectFolder(column.path),
+    });
+  }
+
+  if (!column.error || colFavorited) {
+    commands.push({
+      id: "global.toggle-favorite-folder",
+      scope: "global",
+      section: "folder",
+      label: colFavorited ? "Remove Folder from Favorites" : "Add Folder to Favorites",
+      menuLabel: colFavorited ? "Remove from Favorites" : "Add to Favorites",
+      icon: colFavorited ? <IconStarMinus size="xs" /> : <IconStarPlus size="xs" />,
+      hint: colHint,
+      keywords: ["star", "bookmark", "favorite"],
+      run: () => actions.toggleFavorites([column.path], !colFavorited),
+    });
+  }
+
+  if (column.path !== "/") {
+    commands.push({
+      id: "global.download-folder",
+      scope: "global",
+      section: "folder",
+      label: "Download Folder (.zip)",
+      menuLabel: "Download .zip",
+      icon: <IconFolderDownload size="xs" />,
+      hint: colHint,
+      keywords: ["archive", "zip", "export"],
+      run: () => actions.downloadArchive([column.path]),
+    });
+  }
+
+  if (!column.error) {
+    commands.push(
+      ...clipboxDestinationCommands(
+        column.path,
+        colHint,
+        "global",
+        clipboxPaths,
+        actions.applyClipbox,
+      ),
+    );
+  }
+
+  commands.push({
+    id: "global.copy-folder-path",
+    scope: "global",
+    section: "path",
+    label: "Copy Folder Path",
+    menuLabel: "Copy Path",
+    icon: <IconCopy size="xs" />,
+    hint: colHint,
+    keywords: ["clipboard", "pwd", "location"],
+    run: () => copy(column.path, "path"),
+  });
+
+  return commands;
+}
+
+export function createGlobalCommands(state: CommandState, actions: CommandActions): Command[] {
+  const {
+    serverId = LOCAL_SERVER_ID,
+    servers = [],
+    activeColumn: column,
+    favoritePaths,
+    clipboxPaths,
+    clipboxCount,
+    activitiesCount = 0,
+    showHidden,
+    sortDir,
+    filter,
+    inspectFolder,
+    focused,
+    selectedPaths,
+  } = state;
+  const commands: Command[] = column
+    ? createFolderCommands(
+        column,
+        { favoritePaths, clipboxPaths, inspectingPath: inspectFolder?.path },
+        actions,
+      )
+    : [];
+
+  const selectionReset = focused
+    ? selectedPaths.length === 1 && selectedPaths[0] === focused.path
+    : selectedPaths.length === 0;
+
+  if (filter.length > 0) {
+    commands.push({
+      id: "global.clear-filter",
+      scope: "global",
+      section: "state",
+      label: "Clear Column Filter",
+      icon: <IconX size="xs" />,
+      kbd: COMMAND_KBDS.escape,
+      keywords: ["filter", "reset"],
+      run: actions.clearFilter,
+    });
+  }
+
+  if (inspectFolder) {
+    commands.push({
+      id: "global.close-inspector",
+      scope: "global",
+      section: "state",
+      label: "Close Folder Info",
+      icon: <IconX size="xs" />,
+      kbd: COMMAND_KBDS.escape,
+      keywords: ["inspector", "close", "info"],
+      run: actions.closeInspector,
+    });
+  }
+
+  if (!selectionReset) {
+    commands.push({
+      id: "global.clear-selection",
+      scope: "global",
+      section: "state",
+      label: "Clear Selection",
+      icon: <IconX size="xs" />,
+      kbd: COMMAND_KBDS.escape,
+      keywords: ["deselect", "reset selection"],
+      run: actions.clearSelection,
+    });
+  }
+
+  commands.push(
+    {
+      id: "global.refresh",
+      scope: "global",
+      section: "view",
+      label: "Refresh",
+      icon: <IconRefresh size="xs" />,
+      keywords: ["reload", "sync"],
+      run: actions.refresh,
+    },
+    {
+      id: "global.toggle-hidden",
+      scope: "global",
+      section: "view",
+      label: showHidden ? "Hide Dotfiles" : "Show Dotfiles",
+      menuLabel: "Show dotfiles",
+      icon: showHidden ? <IconEyeSlash size="xs" /> : <IconEye size="xs" />,
+      kbd: COMMAND_KBDS.toggleHidden,
+      keywords: ["hidden", "dotfiles", "toggle"],
+      run: () => actions.setShowHidden((prev) => !prev),
+    },
+    {
+      id: "global.sort-name",
+      scope: "global",
+      section: "sort",
+      label: "Sort by Name",
+      icon: <IconSortAlphaAscending size="xs" />,
+      keywords: ["order", "alphabetical"],
+      run: () => actions.setSortBy("name"),
+    },
+    {
+      id: "global.sort-mtime",
+      scope: "global",
+      section: "sort",
+      label: "Sort by Modified",
+      icon: <IconSortDateDescending size="xs" />,
+      keywords: ["order", "date", "time", "recent"],
+      run: () => actions.setSortBy("mtime"),
+    },
+    {
+      id: "global.sort-size",
+      scope: "global",
+      section: "sort",
+      label: "Sort by Size",
+      icon: <IconSortNumDescending size="xs" />,
+      keywords: ["order", "bytes"],
+      run: () => actions.setSortBy("size"),
+    },
+    {
+      id: "global.toggle-sort-dir",
+      scope: "global",
+      section: "sort",
+      label: sortDir === "desc" ? "Sort Ascending" : "Sort Descending",
+      menuLabel: "Descending",
+      icon: <IconSortArrows size="xs" />,
+      keywords: ["reverse", "order", "ascending", "descending"],
+      run: () => actions.setSortDir(sortDir === "desc" ? "asc" : "desc"),
+    },
+    {
+      id: "global.open-favorites",
+      scope: "global",
+      section: "nav",
+      label: "Open Favorites",
+      icon: <IconStar size="xs" />,
+      keywords: ["bookmarks", "starred"],
+      run: actions.openFavorites,
+    },
+  );
+
+  if (column?.path !== "/") {
+    commands.push({
+      id: "global.go-root",
+      scope: "global",
+      section: "nav",
+      label: "Go to /",
+      icon: <IconFolder size="xs" />,
+      keywords: ["root", "home", "navigate"],
+      run: () => actions.navigate("/"),
+    });
+  }
+
+  if (clipboxCount > 0) {
+    commands.push(
+      {
+        id: "global.open-clipbox",
+        scope: "global",
+        section: "nav",
+        label: "Open Clipbox",
+        icon: <IconBox size="xs" />,
+        hint: String(clipboxCount),
+        keywords: ["clipboard", "staged"],
+        run: actions.openClipbox,
+      },
+      {
+        id: "global.clear-clipbox",
+        scope: "global",
+        section: "nav",
+        label: "Clear Clipbox",
+        icon: <IconBoxMinus size="xs" />,
+        keywords: ["empty", "reset clipbox"],
+        run: actions.clearClipbox,
+      },
+    );
+  }
+
+  if (activitiesCount > 0 && actions.openActivities) {
+    commands.push({
+      id: "global.open-activities",
+      scope: "global",
+      section: "nav",
+      label: "Open Activities",
+      icon: <IconChartActivity size="xs" />,
+      hint: String(activitiesCount),
+      keywords: ["tasks", "progress", "background", "cancel"],
+      run: actions.openActivities,
+    });
+  }
+
+  const activeServer = servers.find((s) => s.id === serverId);
+  if (isServerDisconnected(activeServer) && actions.reconnectServer) {
+    commands.push({
+      id: "global.reconnect-server",
+      scope: "global",
+      section: "server",
+      label: `Reconnect ${activeServer!.name}`,
+      icon: <IconRefresh size="xs" />,
+      hint: activeServer!.ssh,
+      keywords: ["server", "ssh", "retry", "reconnect"],
+      run: actions.reconnectServer,
+    });
+  }
+
+  if (actions.switchServer && servers.length > 1) {
+    for (const srv of servers) {
+      if (srv.id === serverId) continue;
+      commands.push({
+        id: `global.switch-server:${srv.id}`,
+        scope: "global",
+        section: "server",
+        label: `Switch to ${srv.name}`,
+        icon: srv.kind === "local" ? <IconLaptop size="xs" /> : <IconServer size="xs" />,
+        hint: srv.ssh ?? "Local",
+        keywords: ["server", "ssh", "switch", srv.id, srv.ssh ?? "local"],
+        run: () => actions.switchServer!(srv.id),
+      });
+    }
+  }
+
+  return commands;
+}
+
+type EntryCommandOptions = {
+  serverId?: string;
+  favoritePaths: ReadonlySet<string>;
+  clipboxPaths: ReadonlySet<string>;
+  focusedPath?: string | null;
+  nextColumnPath?: string;
+  includeRedundantOpen?: boolean;
+};
+
+function createEntryCommands(
+  entries: readonly FsEntry[],
+  columnIndex: number,
+  scope: "selected" | "focused",
+  opts: EntryCommandOptions,
+  actions: CommandActions,
+): Command[] {
+  if (entries.length === 0 || columnIndex < 0) return [];
+
+  const {
+    serverId = LOCAL_SERVER_ID,
+    favoritePaths,
+    clipboxPaths,
+    focusedPath,
+    nextColumnPath,
+    includeRedundantOpen = false,
+  } = opts;
+  const copy = actions.copy ?? copyToClipboard;
+  const download = actions.download ?? triggerDownload;
+  const targetEntries = [...entries];
+  const entry = targetEntries.length === 1 ? targetEntries[0]! : undefined;
+  const isBatch = targetEntries.length > 1;
+  const isDir = entry ? isDirEntry(entry) : false;
+  const hint = isBatch ? `${targetEntries.length} items` : entry!.name;
+
+  const nonRootEntries = targetEntries.filter((e) => e.path !== "/");
+  const allFavorited = targetEntries.every((e) => favoritePaths.has(e.path));
+  const allInClipbox =
+    nonRootEntries.length > 0 && nonRootEntries.every((e) => clipboxPaths.has(e.path));
+  const canDownload = targetEntries.every((e) => !e.broken);
+
+  const commands: Command[] = [];
+
+  if (!isBatch && entry) {
+    const alreadyOpen = isDir ? nextColumnPath === entry.path : focusedPath === entry.path;
+    if (includeRedundantOpen || !alreadyOpen) {
+      commands.push({
+        id: `${scope}.open`,
+        scope,
+        section: "open",
+        label: isDir ? "Open" : "Preview",
+        icon: <IconArrowRight size="xs" />,
+        hint,
+        keywords: isDir ? ["enter", "open folder"] : ["view", "inspect file"],
+        run: () => actions.select(entry, columnIndex, "single"),
+      });
+    }
+
+    if (isDir) {
+      commands.push({
+        id: `${scope}.info`,
+        scope,
+        section: "open",
+        label: scope === "focused" ? "Focused Folder Info" : "Selected Folder Info",
+        menuLabel: "Info",
+        icon: <IconCircleInfo size="xs" />,
+        hint,
+        keywords: ["inspect", "metadata", "permissions"],
+        run: () => actions.inspectFolder(entry.path),
+      });
+    }
+  }
+
+  commands.push({
+    id: `${scope}.toggle-favorites`,
+    scope,
+    section: "open",
+    label: toggleCollectionLabel("Favorites", targetEntries.length, allFavorited),
+    icon: allFavorited ? <IconStarMinus size="xs" /> : <IconStarPlus size="xs" />,
+    hint: isBatch ? undefined : hint,
+    keywords: ["star", "bookmark", "favorite"],
+    run: () =>
+      actions.toggleFavorites(
+        targetEntries.map((e) => e.path),
+        !allFavorited,
+      ),
+  });
+
+  if (canDownload) {
+    const isArchive = isBatch || isDir;
+    const paths = isBatch ? targetEntries.map((e) => e.path) : [entry!.path];
+    commands.push({
+      id: `${scope}.download`,
+      scope,
+      section: "open",
+      label: isBatch
+        ? `Download ${targetEntries.length} as .zip`
+        : isDir
+          ? "Download .zip"
+          : "Download",
+      icon: isArchive ? <IconFolderDownload size="xs" /> : <IconDownload size="xs" />,
+      hint: isBatch ? undefined : hint,
+      keywords: ["export", "save", "zip"],
+      run: () =>
+        isArchive
+          ? actions.downloadArchive(paths)
+          : download(fileUrl(entry!.path, true, undefined, serverId)),
+    });
+  }
+
+  if (!isBatch && entry && entry.path !== "/") {
+    commands.push({
+      id: `${scope}.rename`,
+      scope,
+      section: "edit",
+      label: "Rename",
+      icon: <IconPencil size="xs" />,
+      hint,
+      keywords: ["move", "edit name"],
+      run: () => actions.openDialog({ kind: "rename", entry }),
+    });
+  }
+
+  commands.push({
+    id: `${scope}.duplicate`,
+    scope,
+    section: "edit",
+    label: isBatch ? `Duplicate ${targetEntries.length} items` : "Duplicate",
+    icon: <IconDuplicate size="xs" />,
+    hint: isBatch ? undefined : hint,
+    keywords: ["clone", "copy"],
+    run: () => actions.duplicate(targetEntries),
+  });
+
+  if (nonRootEntries.length === targetEntries.length && canDownload) {
+    commands.push({
+      id: `${scope}.compress`,
+      scope,
+      section: "edit",
+      label: "Compress to zip",
+      icon: <IconFileZip size="xs" />,
+      hint: isBatch ? undefined : hint,
+      keywords: ["archive", "zip", "compress"],
+      run: () => actions.compress(targetEntries),
+    });
+  }
+
+  if (targetEntries.every((e) => !e.broken && isFileEntry(e) && fileExtension(e.name) === "zip")) {
+    commands.push({
+      id: `${scope}.unzip`,
+      scope,
+      section: "edit",
+      label: "Unzip",
+      icon: <IconArchiveExport size="xs" />,
+      hint: isBatch ? undefined : hint,
+      keywords: ["extract", "unzip", "archive", "zip"],
+      run: () => actions.unzip(targetEntries),
+    });
+  }
+
+  if (nonRootEntries.length > 0) {
+    commands.push({
+      id: `${scope}.toggle-clipbox`,
+      scope,
+      section: "edit",
+      label: toggleCollectionLabel("Clipbox", nonRootEntries.length, allInClipbox),
+      icon: allInClipbox ? <IconBoxMinus size="xs" /> : <IconBoxPlus size="xs" />,
+      hint: isBatch ? undefined : hint,
+      keywords: ["cut", "copy", "clipboard", "stage"],
+      run: () => actions.toggleClipbox(nonRootEntries, !allInClipbox),
+    });
+  }
+
+  commands.push({
+    id: `${scope}.copy-path`,
+    scope,
+    section: "edit",
+    label: isBatch ? `Copy ${targetEntries.length} Paths` : "Copy Path",
+    icon: <IconCopy size="xs" />,
+    hint: isBatch ? undefined : hint,
+    keywords: ["clipboard", "location"],
+    run: () => copy(targetEntries.map((e) => e.path).join("\n"), isBatch ? "paths" : "path"),
+  });
+
+  if (!isBatch && entry && isDir && !entry.broken) {
+    commands.push(
+      ...clipboxDestinationCommands(entry.path, hint, scope, clipboxPaths, actions.applyClipbox),
+    );
+  }
+
+  if (nonRootEntries.length > 0) {
+    commands.push({
+      id: `${scope}.delete`,
+      scope,
+      section: "danger",
+      label: nonRootEntries.length > 1 ? `Delete ${nonRootEntries.length} items` : "Delete",
+      icon: <IconTrash size="xs" kind="danger" />,
+      hint: isBatch ? undefined : hint,
+      kbd: scope === "selected" ? COMMAND_KBDS.delete : undefined,
+      danger: true,
+      keywords: ["remove", "trash"],
+      run: () => actions.openDialog({ kind: "delete", entries: nonRootEntries }),
+    });
+  }
+
+  return commands;
+}
+
+export function createSelectedCommands(
+  entries: readonly FsEntry[],
+  columnIndex: number,
+  opts: EntryCommandOptions,
+  actions: CommandActions,
+): Command[] {
+  return createEntryCommands(entries, columnIndex, "selected", opts, actions);
+}
+
+/**
+ * Returns the item's context-menu commands for the Inspector header menu,
+ * omitting the redundant action that opened the card ("Info" or "Preview")
+ * and omitting "Open" when the folder is already open as a column.
+ */
+export function createInspectorCommands(
+  entry: FsEntry,
+  columns: readonly DirListing[],
+  opts: {
+    serverId?: string;
+    favoritePaths: ReadonlySet<string>;
+    clipboxPaths: ReadonlySet<string>;
+  },
+  actions: CommandActions,
+): Command[] {
+  if (isDirEntry(entry)) {
+    if (entry.path === "/") {
+      const rootCol = columns[0];
+      return rootCol
+        ? createFolderCommands(rootCol, opts, actions).filter((c) => c.id !== "global.folder-info")
+        : [];
+    }
+    const parentColIdx = columns.findIndex((c) => c.path === parentDir(entry.path));
+    if (parentColIdx < 0) return [];
+    const isOpenDir = columns.some((c) => c.path === entry.path);
+    return createSelectedCommands(
+      [entry],
+      parentColIdx,
+      { ...opts, includeRedundantOpen: true },
+      actions,
+    ).filter((c) => c.id !== "selected.info" && (!isOpenDir || c.id !== "selected.open"));
+  }
+
+  const parentColIdx = columns.findIndex((c) => c.path === parentDir(entry.path));
+  if (parentColIdx < 0) return [];
+  return createSelectedCommands(
+    [entry],
+    parentColIdx,
+    { ...opts, includeRedundantOpen: true },
+    actions,
+  ).filter((c) => c.id !== "selected.open");
+}
+
+export function createFavoriteCommands(
+  favorites: readonly FavoriteEntry[],
+  actions: CommandActions,
+): Command[] {
+  return favorites.map((fav) => {
+    const parent = fav.path === "/" ? undefined : parentDir(fav.path);
+    return {
+      id: `favorite:${fav.path}`,
+      scope: "favorite",
+      section: "favorites",
+      label: fav.name,
+      icon: fav.entry ? (
+        <EntryIcon entry={fav.entry} size="xs" />
+      ) : (
+        <IconFileAlert size="xs" kind="danger" />
+      ),
+      hint: parent,
+      danger: fav.entry === null,
+      keywords: ["favorite", "star", "bookmark", fav.path],
+      run: () => {
+        if (!fav.entry) {
+          toast.error(`Path not found: ${fav.path}`);
+          return;
+        }
+        actions.navigate(fav.path);
+      },
+    };
+  });
+}
+
+export function buildCommands(state: CommandState, actions: CommandActions) {
+  const global = createGlobalCommands(state, actions);
+  const favorites = state.favorites ? createFavoriteCommands(state.favorites, actions) : [];
+  const entryOpts = {
+    serverId: state.serverId,
+    favoritePaths: state.favoritePaths,
+    clipboxPaths: state.clipboxPaths,
+    focusedPath: state.focused?.path ?? null,
+    nextColumnPath: state.nextColumnPath,
+    includeRedundantOpen: false,
+  };
+  const selected = createEntryCommands(
+    state.batchSelectedEntries,
+    state.activeColIdx,
+    "selected",
+    entryOpts,
+    actions,
+  );
+  const focusedEntry =
+    state.focused &&
+    state.focused.path !== "/" &&
+    !(
+      state.batchSelectedEntries.length === 1 &&
+      state.batchSelectedEntries[0]!.path === state.focused.path
+    )
+      ? state.focused
+      : null;
+  const focused = focusedEntry
+    ? createEntryCommands([focusedEntry], state.activeColIdx, "focused", entryOpts, actions)
+    : [];
+  const all = [...selected, ...focused, ...global, ...favorites];
+  const byId = new Map(all.map((cmd) => [cmd.id, cmd]));
+  const selectedLabel =
+    state.batchSelectedEntries.length > 1
+      ? `Selected · ${state.batchSelectedEntries.length} items`
+      : state.batchSelectedEntries.length === 1
+        ? `Selected · ${state.batchSelectedEntries[0]!.name}`
+        : "Selected";
+  const groups: CommandGroup[] = [
+    { id: "selected", label: selectedLabel, items: selected },
+    {
+      id: "focused",
+      label: state.focused ? `Focused · ${state.focused.name}` : "Focused",
+      items: focused,
+    },
+    {
+      id: "global",
+      label: state.activeColumn ? `Global · ${state.activeColumn.name}` : "Global",
+      items: global,
+    },
+    { id: "favorites", label: "Favorites", items: favorites },
+  ].filter((group) => group.items.length > 0);
+  return {
+    all,
+    global,
+    selected,
+    focused,
+    favorites,
+    groups,
+    byId,
+    run: (id: string) => {
+      const cmd = byId.get(id);
+      if (!cmd) return false;
+      void cmd.run();
+      return true;
+    },
+  };
+}
+
+export function useCommandRegistry(
+  state: CommandState,
+  actions: CommandActions,
+  paletteOpen: boolean,
+) {
+  const latestRef = useRef({ state, actions });
+  latestRef.current = { state, actions };
+
+  // Stable dispatcher: avoids rebuilding commands and re-rendering TopBar/hotkeys on navigation.
+  const run = useCallback(
+    (id: string) => buildCommands(latestRef.current.state, latestRef.current.actions).run(id),
+    [],
+  );
+
+  const folderFor = useCallback(
+    (column: DirListing) =>
+      createFolderCommands(
+        column,
+        { favoritePaths: state.favoritePaths, clipboxPaths: state.clipboxPaths },
+        actions,
+      ),
+    [actions, state.clipboxPaths, state.favoritePaths],
+  );
+
+  const selectedFor = useCallback(
+    (entries: FsEntry[], columnIndex: number) =>
+      createSelectedCommands(
+        entries,
+        columnIndex,
+        {
+          serverId: state.serverId,
+          favoritePaths: state.favoritePaths,
+          clipboxPaths: state.clipboxPaths,
+          includeRedundantOpen: true,
+        },
+        actions,
+      ),
+    [actions, state.clipboxPaths, state.favoritePaths, state.serverId],
+  );
+
+  const inspectorFor = useCallback(
+    (entry: FsEntry, columns: readonly DirListing[]) =>
+      createInspectorCommands(
+        entry,
+        columns,
+        {
+          serverId: state.serverId,
+          favoritePaths: state.favoritePaths,
+          clipboxPaths: state.clipboxPaths,
+        },
+        actions,
+      ),
+    [actions, state.clipboxPaths, state.favoritePaths, state.serverId],
+  );
+
+  const {
+    serverId,
+    servers,
+    activeColumn,
+    activeColIdx,
+    nextColumnPath,
+    batchSelectedEntries,
+    favorites,
+    favoritePaths,
+    clipboxPaths,
+    clipboxCount,
+    activitiesCount,
+    showHidden,
+    sortDir,
+    filter,
+    inspectFolder,
+    focused,
+    selectedPaths,
+  } = state;
+
+  const paletteGroups = useMemo<CommandGroup[]>(() => {
+    if (!paletteOpen) return EMPTY_GROUPS;
+    return buildCommands(
+      {
+        serverId,
+        servers,
+        activeColumn,
+        activeColIdx,
+        nextColumnPath,
+        batchSelectedEntries,
+        favorites,
+        favoritePaths,
+        clipboxPaths,
+        clipboxCount,
+        activitiesCount,
+        showHidden,
+        sortDir,
+        filter,
+        inspectFolder,
+        focused,
+        selectedPaths,
+      },
+      actions,
+    ).groups;
+  }, [
+    actions,
+    activeColIdx,
+    activeColumn,
+    activitiesCount,
+    batchSelectedEntries,
+    clipboxCount,
+    clipboxPaths,
+    favorites,
+    favoritePaths,
+    filter,
+    focused,
+    inspectFolder,
+    nextColumnPath,
+    paletteOpen,
+    selectedPaths,
+    serverId,
+    servers,
+    showHidden,
+    sortDir,
+  ]);
+
+  return { run, folderFor, selectedFor, inspectorFor, paletteGroups };
+}
+
+export function renderCommandMenuItems(
+  commands: readonly Command[],
+  Item: ComponentType<{
+    onClick?: () => void;
+    kbd?: string | readonly string[];
+    children: ReactNode;
+  }>,
+  Separator: ComponentType,
+) {
+  let lastSection: string | undefined;
+  return commands.map((cmd, idx) => {
+    const showSeparator = idx > 0 && cmd.section !== lastSection;
+    lastSection = cmd.section;
+    const text = cmd.menuLabel ?? cmd.label;
+    return (
+      <Fragment key={cmd.id}>
+        {showSeparator && <Separator />}
+        <Item kbd={cmd.kbd} onClick={() => void cmd.run()}>
+          {cmd.icon}
+          {cmd.danger ? (
+            <Text size="sm" kind="danger">
+              {text}
+            </Text>
+          ) : (
+            text
+          )}
+        </Item>
+      </Fragment>
+    );
+  });
+}

@@ -1,0 +1,37 @@
+{
+  "name": "io",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Keyboard-friendly column file manager for the browser with local and SSH remotes",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vladstudio/io.git"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "bun --hot src/server/index.ts",
+    "start": "bun src/server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint src/ tests/",
+    "fmt": "oxfmt src/ tests/",
+    "fmt:check": "oxfmt --check src/ tests/",
+    "test": "bun test",
+    "check": "bun run lint && bun run typecheck && bun run fmt:check && bun test"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.10.0",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "react-hotkeys-hook": "^5.4.0",
+    "vui": "github:vladstudio/vui#50beeb3e5174ba44f74292745ad746e91712cdda"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.95.0",
+    "typescript": "^5.8.3"
+  }
+}
