@@ -14,7 +14,7 @@ import {
   useTheme,
 } from "vui";
 import { LOCAL_SERVER_ID, isServerDisconnected, type FsEntry } from "../shared/types";
-import { canCopyClipboxTo, canMoveClipboxTo, clipboxPathsForServer, useClipbox } from "./clipbox";
+import { canCopyClipboxTo, canMoveClipboxTo, clipboxPathsForServer } from "./clipbox";
 import { useCommandRegistry, type CommandActions } from "./commands";
 import { ActionDialogs, type DialogAction } from "./components/ActionDialogs";
 import { ActivitiesPopover } from "./components/ActivitiesPopover";
@@ -26,8 +26,7 @@ import { ServerSelector } from "./components/ServerSelector";
 import { TopBar } from "./components/TopBar";
 import { getColumnFilter } from "./hooks/columnFilters";
 import { useActivities } from "./hooks/useActivities";
-import { useColumns, type ListQuery, type SelectMode } from "./hooks/useColumns";
-import { useServers } from "./hooks/useServers";
+import { useWorkspace, type SelectMode } from "./hooks/useColumns";
 import {
   navigateUpMobile,
   resolveMobileUpTarget,
@@ -100,22 +99,12 @@ const NAV_AND_ACTION_KEYS = [
 ];
 
 interface WorkspaceProps {
-  serversState: ReturnType<typeof useServers>;
+  workspace: ReturnType<typeof useWorkspace>;
   activitiesState: ReturnType<typeof useActivities>;
-  clipboxState: ReturnType<typeof useClipbox>;
-  prefs: ListQuery;
-  onPrefsChange: (next: ListQuery) => void;
   isMobile: boolean;
 }
 
-function Workspace({
-  serversState,
-  activitiesState,
-  clipboxState,
-  prefs,
-  onPrefsChange,
-  isMobile,
-}: WorkspaceProps) {
+function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   const [dialogAction, setDialogAction] = useState<DialogAction | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
@@ -124,30 +113,14 @@ function Workspace({
   const [clipboxOpen, setClipboxOpen] = useState(false);
   const [activitiesOpen, setActivitiesOpen] = useState(false);
 
+  const { activities, cancelActivity } = activitiesState;
   const {
     serverId,
-    initialPath,
-    clearFilterOnInit,
     activeServer,
     servers,
     serversLoading,
     configError,
-    refreshServers,
-    switchServer,
-    reconnectServer,
-    reportWorkspacePath,
-  } = serversState;
-  const { activities, runActivity, cancelActivity } = activitiesState;
-  const { clipbox, refreshClipbox, toggleClipbox, removeFromClipbox, clearClipbox, applyClipbox } =
-    clipboxState;
-
-  const clipboxPaths = useMemo(() => clipboxPathsForServer(clipbox, serverId), [clipbox, serverId]);
-
-  const serverReady = Boolean(
-    activeServer && (activeServer.kind === "local" || activeServer.status === "connected"),
-  );
-
-  const {
+    prefs,
     columns,
     visibleEntriesByCol,
     activeContext,
@@ -159,10 +132,14 @@ function Workspace({
     favoritesLoading,
     favoritesError,
     favoritePaths,
+    clipbox,
     filters,
     filter,
     loading,
     wsConnected,
+    refreshServers,
+    switchServer,
+    reconnectServer,
     setInspectFolder,
     openFolderInfo,
     refreshFavorites,
@@ -190,18 +167,14 @@ function Workspace({
     deleteEntries,
     compressEntries,
     unzipEntries,
-  } = useColumns({
-    serverId,
-    serverReady,
-    initialPath,
-    clearFilterOnInit,
-    prefs,
-    onPrefsChange,
-    onRefreshServers: refreshServers,
-    onActivePathChange: reportWorkspacePath,
-    clipbox: clipboxState,
-    runActivity,
-  });
+    refreshClipbox,
+    toggleClipbox,
+    removeFromClipbox,
+    clearClipbox,
+    applyClipbox,
+  } = workspace;
+
+  const clipboxPaths = useMemo(() => clipboxPathsForServer(clipbox, serverId), [clipbox, serverId]);
 
   useEffect(() => {
     if (clipbox.length === 0 && clipboxOpen) setClipboxOpen(false);
@@ -368,7 +341,8 @@ function Workspace({
       inspectFolder: (dirPath) => void openFolderInfo(dirPath),
       toggleFavorites: (paths, add) => void toggleFavorites(paths, add),
       toggleClipbox: (entries, add) => toggleClipbox(serverId, entries, add),
-      applyClipbox: (mode, destDir) => void applyClipbox(mode, serverId, destDir, applyMutation),
+      applyClipbox: (mode, destDir) =>
+        void applyClipbox(mode, serverId, destDir, (res) => applyMutation(res, serverId)),
       openSearch: (dirPath) => {
         pendingFocusPathRef.current = null;
         setDialogAction({ kind: "search", dirPath });
@@ -651,7 +625,7 @@ function Workspace({
               canCopyHere={canCopyClipboxHere}
               canMoveHere={canMoveClipboxHere}
               onApplyClipbox={(mode, destDir) =>
-                void applyClipbox(mode, serverId, destDir, applyMutation)
+                void applyClipbox(mode, serverId, destDir, (res) => applyMutation(res, serverId))
               }
               onRefresh={() => void refreshClipbox()}
               onNavigate={navigateToPath}
@@ -813,7 +787,7 @@ function Workspace({
         action={dialogAction}
         showHidden={prefs.showHidden}
         onClose={() => setDialogAction(null)}
-        onCompleted={(res) => void applyMutation(res)}
+        onCompleted={(res) => void applyMutation(res, serverId)}
         onDeleteEntries={(entries) => {
           clearSelectMode();
           void deleteEntries(entries);
@@ -827,11 +801,6 @@ function Workspace({
 export function App() {
   const isDark = useTheme();
   const isMobile = useMobile();
-  const [prefs, setPrefs] = useState<ListQuery>({
-    showHidden: true,
-    sortBy: "name",
-    sortDir: "asc",
-  });
 
   useEffect(() => {
     const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
@@ -845,21 +814,13 @@ export function App() {
   useMobileKeyboardVars(isMobile);
 
   const activitiesState = useActivities();
-  const serversState = useServers();
-  const clipboxState = useClipbox({
-    servers: serversState.servers,
-    onRefreshServers: serversState.refreshServers,
-    runActivity: activitiesState.runActivity,
-  });
+  const workspace = useWorkspace({ runActivity: activitiesState.runActivity });
 
   return (
     <Workspace
-      key={serversState.serverId}
-      serversState={serversState}
+      key={workspace.serverId}
+      workspace={workspace}
       activitiesState={activitiesState}
-      clipboxState={clipboxState}
-      prefs={prefs}
-      onPrefsChange={setPrefs}
       isMobile={isMobile}
     />
   );

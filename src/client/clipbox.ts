@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "vui";
 import {
   LOCAL_SERVER_ID,
@@ -276,19 +275,10 @@ export function canMoveClipboxTo(
   return false;
 }
 
-interface ClipboxHost {
-  servers: readonly ServerInfo[];
-  onRefreshServers: () => Promise<ServersResponse | null>;
+export interface ClipboxDeps {
+  getServers: () => readonly ServerInfo[];
+  refreshServers: () => Promise<ServersResponse | null>;
   runActivity: ReturnType<typeof useActivities>["runActivity"];
-}
-
-export interface ClipboxSyncHandle {
-  refreshClipbox: (targetServerIds?: readonly string[]) => Promise<void>;
-  reconcileServerMutation: (
-    serverId: string,
-    mutation: { selectPath?: string; removedPaths?: readonly string[] },
-  ) => void;
-  syncServerDir: (serverId: string, changedDir: string, entries: readonly FsEntry[]) => void;
 }
 
 function connectedServerIds(servers: readonly ServerInfo[]): Set<string> {
@@ -299,7 +289,7 @@ function connectedServerIds(servers: readonly ServerInfo[]): Set<string> {
   return out;
 }
 
-function createClipboxController(hostRef: { current: ClipboxHost }) {
+export function createClipboxController(deps: ClipboxDeps) {
   const store = createStore<ClipboxEntry[]>(buildClipboxStubs(loadStoredClipboxItems()));
   let mountedAc = new AbortController();
   let refreshAc: AbortController | null = null;
@@ -325,7 +315,7 @@ function createClipboxController(hostRef: { current: ClipboxHost }) {
     const items = store.get();
     if (items.length === 0) return;
 
-    const connected = connectedServerIds(hostRef.current.servers);
+    const connected = connectedServerIds(deps.getServers());
     const filterSet = targetServerIds ? new Set(targetServerIds) : null;
     const toStat = items.filter(
       (item) => connected.has(item.serverId) && (!filterSet || filterSet.has(item.serverId)),
@@ -374,7 +364,7 @@ function createClipboxController(hostRef: { current: ClipboxHost }) {
       );
 
       if (signal.aborted || seq !== refreshSeq) return;
-      if (saw502) void hostRef.current.onRefreshServers();
+      if (saw502) void deps.refreshServers();
       if (updates.size === 0) return;
 
       commitClipbox(
@@ -454,7 +444,7 @@ function createClipboxController(hostRef: { current: ClipboxHost }) {
     const summaryLabel =
       items.length === 1 ? entryNameFromPath(items[0]!.path) : `${items.length} items`;
 
-    const res = await hostRef.current.runActivity({
+    const res = await deps.runActivity({
       summary: `${activeVerb} ${summaryLabel}`,
       errorLabel: `${mode === "move" ? "Move" : "Copy"} failed`,
       run: ({ signal }) =>
@@ -480,7 +470,7 @@ function createClipboxController(hostRef: { current: ClipboxHost }) {
     ];
 
     if (res.ok) {
-      if (hasCrossServer) void hostRef.current.onRefreshServers();
+      if (hasCrossServer) void deps.refreshServers();
       const doneVerb = mode === "move" ? "Moved" : "Copied";
       toast(
         items.length === 1
@@ -496,7 +486,7 @@ function createClipboxController(hostRef: { current: ClipboxHost }) {
       return;
     }
 
-    const refreshedServers = hasCrossServer ? await hostRef.current.onRefreshServers() : null;
+    const refreshedServers = hasCrossServer ? await deps.refreshServers() : null;
     const isPreflight =
       !res.cancelled &&
       res.error instanceof ApiError &&
@@ -504,7 +494,7 @@ function createClipboxController(hostRef: { current: ClipboxHost }) {
 
     let movedSources: ClipboxItemRef[] = [];
     if (mode === "move" && !isPreflight) {
-      const connected = connectedServerIds(refreshedServers?.servers ?? hostRef.current.servers);
+      const connected = connectedServerIds(refreshedServers?.servers ?? deps.getServers());
       const missing = await Promise.all(
         sources.map(async (src): Promise<ClipboxItemRef | null> => {
           if (!connected.has(src.serverId)) return null;
@@ -577,40 +567,5 @@ function createClipboxController(hostRef: { current: ClipboxHost }) {
       syncServerDir,
       applyClipbox,
     },
-  };
-}
-
-export function useClipbox({
-  servers,
-  onRefreshServers,
-  runActivity,
-}: {
-  servers: readonly ServerInfo[];
-  onRefreshServers: () => Promise<ServersResponse | null>;
-  runActivity: ReturnType<typeof useActivities>["runActivity"];
-}) {
-  const hostRef = useRef<ClipboxHost>({ servers, onRefreshServers, runActivity });
-  hostRef.current = { servers, onRefreshServers, runActivity };
-
-  const [ctrl] = useState(() => createClipboxController(hostRef));
-  const clipbox = useSyncExternalStore(ctrl.store.subscribe, ctrl.store.get);
-
-  useEffect(() => ctrl.mount(), [ctrl]);
-
-  const connectedKey = [...connectedServerIds(servers)].sort().join("\0");
-  const prevConnectedRef = useRef<Set<string>>(new Set());
-
-  useEffect(() => {
-    const next = new Set(connectedKey ? connectedKey.split("\0") : []);
-    const newlyConnected = [...next].filter((id) => !prevConnectedRef.current.has(id));
-    prevConnectedRef.current = next;
-    if (newlyConnected.length > 0) {
-      void ctrl.actions.refreshClipbox();
-    }
-  }, [connectedKey, ctrl]);
-
-  return {
-    clipbox,
-    ...ctrl.actions,
   };
 }
