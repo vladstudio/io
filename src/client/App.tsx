@@ -25,7 +25,9 @@ import { ClipboxPopover, FavoritesPopover } from "./components/PathListPopover";
 import { ServerSelector } from "./components/ServerSelector";
 import { TopBar } from "./components/TopBar";
 import { getColumnFilter } from "./hooks/columnFilters";
-import { useColumns, type SelectMode } from "./hooks/useColumns";
+import { useActivities } from "./hooks/useActivities";
+import { useColumns, type ListQuery, type SelectMode } from "./hooks/useColumns";
+import { useServers } from "./hooks/useServers";
 import {
   navigateUpMobile,
   resolveMobileUpTarget,
@@ -93,35 +95,49 @@ const NAV_AND_ACTION_KEYS = [
   "escape",
 ];
 
-export function App() {
-  const isDark = useTheme();
-  const isMobile = useMobile();
+interface WorkspaceProps {
+  serversState: ReturnType<typeof useServers>;
+  activitiesState: ReturnType<typeof useActivities>;
+  prefs: ListQuery;
+  onPrefsChange: (next: ListQuery) => void;
+  isMobile: boolean;
+}
+
+function Workspace({
+  serversState,
+  activitiesState,
+  prefs,
+  onPrefsChange,
+  isMobile,
+}: WorkspaceProps) {
   const [dialogAction, setDialogAction] = useState<DialogAction | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
-
-  useEffect(() => {
-    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-    const next = faviconHref(isDark);
-    if (link && link.getAttribute("href") !== next) link.href = next;
-    const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    const color = isDark ? "#222426" : "#fbf9f8";
-    if (themeColor && themeColor.content !== color) themeColor.content = color;
-  }, [isDark]);
-
-  useMobileKeyboardVars(isMobile);
   const [serversOpen, setServersOpen] = useState(false);
   const [favoritesOpen, setFavoritesOpen] = useState(false);
   const [clipboxOpen, setClipboxOpen] = useState(false);
   const [activitiesOpen, setActivitiesOpen] = useState(false);
+
   const {
     serverId,
+    initialPath,
+    clearFilterOnInit,
+    activeServer,
     servers,
     serversLoading,
     configError,
     refreshServers,
     switchServer,
     reconnectServer,
+    reportWorkspacePath,
+  } = serversState;
+  const { activities, runActivity, cancelActivity } = activitiesState;
+
+  const serverReady = Boolean(
+    activeServer && (activeServer.kind === "local" || activeServer.status === "connected"),
+  );
+
+  const {
     columns,
     visibleEntriesByCol,
     activeContext,
@@ -129,37 +145,32 @@ export function App() {
     focused,
     selectedPaths,
     inspectFolder,
-    setInspectFolder,
-    openFolderInfo,
     favorites,
     favoritesLoading,
     favoritesError,
     favoritePaths,
-    refreshFavorites,
-    toggleFavorites,
     clipbox,
     clipboxPaths,
+    filters,
+    filter,
+    loading,
+    wsConnected,
+    setInspectFolder,
+    openFolderInfo,
+    refreshFavorites,
+    toggleFavorites,
     refreshClipbox,
     toggleClipbox,
     removeFromClipbox,
     clearClipbox,
     applyClipbox,
-    showHidden,
     setShowHidden,
-    sortBy,
     setSortBy,
-    sortDir,
     setSortDir,
-    filters,
-    filter,
     getActiveFilter,
     setFilter,
     setColumnFilter,
     clearFilter,
-    loading,
-    wsConnected,
-    activities,
-    cancelActivity,
     openEntry,
     moveFocus,
     toggleFocusedSelection,
@@ -176,14 +187,17 @@ export function App() {
     deleteEntries,
     compressEntries,
     unzipEntries,
-  } = useColumns();
-
-  useEffect(() => {
-    setDialogAction(null);
-    setFavoritesOpen(false);
-    setClipboxOpen(false);
-    setPaletteOpen(false);
-  }, [serverId]);
+  } = useColumns({
+    serverId,
+    serverReady,
+    initialPath,
+    clearFilterOnInit,
+    prefs,
+    onPrefsChange,
+    onRefreshServers: refreshServers,
+    onActivePathChange: reportWorkspacePath,
+    runActivity,
+  });
 
   useEffect(() => {
     if (clipbox.length === 0 && clipboxOpen) setClipboxOpen(false);
@@ -423,8 +437,8 @@ export function App() {
       clipboxPaths,
       clipboxCount: clipbox.length,
       activitiesCount: activities.length,
-      showHidden,
-      sortDir,
+      showHidden: prefs.showHidden,
+      sortDir: prefs.sortDir,
       filter: isMobile ? mobileView.filter : filter,
       inspectFolder,
       focused: isMobile ? mobileView.focused : focused,
@@ -444,7 +458,6 @@ export function App() {
       ? activeContext.entries[activeContext.rowIdx]?.path
       : activeContext.entries[0]?.path;
 
-  const activeServer = servers.find((s) => s.id === serverId);
   const isServerConnecting =
     activeServer?.status === "connecting" || (serversLoading && !activeServer);
   const missingServerError =
@@ -566,7 +579,6 @@ export function App() {
 
   const inspectorNode = inspectorEntry ? (
     <InspectorColumn
-      key={serverId}
       serverId={serverId}
       entry={inspectorEntry}
       folderItemCount={inspectedFolderCount}
@@ -574,7 +586,7 @@ export function App() {
       onBack={isMobile && mobileUpTarget ? handleMobileBack : undefined}
       getCommands={getInspectorCommands}
       onClose={!isMobile && inspectFolder ? closeInspector : undefined}
-      onEntryUpdated={(updated) => updateEntry(updated, serverId)}
+      onEntryUpdated={updateEntry}
     />
   ) : null;
 
@@ -638,9 +650,9 @@ export function App() {
             />
           </>
         }
-        showHidden={showHidden}
-        sortBy={sortBy}
-        sortDir={sortDir}
+        showHidden={prefs.showHidden}
+        sortBy={prefs.sortBy}
+        sortDir={prefs.sortDir}
         loading={loading}
         wsConnected={wsConnected}
         activities={
@@ -786,9 +798,9 @@ export function App() {
       <ActionDialogs
         serverId={serverId}
         action={dialogAction}
-        showHidden={showHidden}
+        showHidden={prefs.showHidden}
         onClose={() => setDialogAction(null)}
-        onCompleted={(res) => void applyMutation(res, serverId)}
+        onCompleted={(res) => void applyMutation(res)}
         onDeleteEntries={(entries) => {
           clearSelectMode();
           void deleteEntries(entries);
@@ -796,5 +808,40 @@ export function App() {
         onNavigate={navigateToPath}
       />
     </VGroup>
+  );
+}
+
+export function App() {
+  const isDark = useTheme();
+  const isMobile = useMobile();
+  const [prefs, setPrefs] = useState<ListQuery>({
+    showHidden: true,
+    sortBy: "name",
+    sortDir: "asc",
+  });
+
+  useEffect(() => {
+    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    const next = faviconHref(isDark);
+    if (link && link.getAttribute("href") !== next) link.href = next;
+    const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    const color = isDark ? "#222426" : "#fbf9f8";
+    if (themeColor && themeColor.content !== color) themeColor.content = color;
+  }, [isDark]);
+
+  useMobileKeyboardVars(isMobile);
+
+  const activitiesState = useActivities();
+  const serversState = useServers();
+
+  return (
+    <Workspace
+      key={serversState.serverId}
+      serversState={serversState}
+      activitiesState={activitiesState}
+      prefs={prefs}
+      onPrefsChange={setPrefs}
+      isMobile={isMobile}
+    />
   );
 }

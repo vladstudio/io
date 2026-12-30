@@ -161,6 +161,28 @@ export function reconcileClipboxMutation(
   return next.length === current.length ? (current as ClipboxEntry[]) : next;
 }
 
+export function syncClipboxDirEntries(
+  current: readonly ClipboxEntry[],
+  changedDir: string,
+  entries: readonly FsEntry[],
+): ClipboxEntry[] {
+  if (!current.some((c) => parentDir(c.path) === changedDir)) {
+    return current as ClipboxEntry[];
+  }
+  const byPath = new Map(entries.map((e) => [e.path, e]));
+  let changed = false;
+  const next = current.map((c) => {
+    if (parentDir(c.path) !== changedDir) return c;
+    const fresh = byPath.get(c.path);
+    if (!fresh) return c;
+    const candidate: ClipboxEntry = { path: fresh.path, name: fresh.name, entry: fresh };
+    if (areClipboxEntriesEqual([c], [candidate])) return c;
+    changed = true;
+    return candidate;
+  });
+  return changed ? next : (current as ClipboxEntry[]);
+}
+
 export function canCopyClipboxTo(clipboxPaths: Iterable<string>, destDir: string): boolean {
   let count = 0;
   for (const p of clipboxPaths) {

@@ -1,6 +1,7 @@
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type Dispatch,
@@ -8,7 +9,6 @@ import {
 } from "react";
 import { toast } from "vui";
 import {
-  LOCAL_SERVER,
   LOCAL_SERVER_ID,
   apiUrl,
   archiveDownloadUrl,
@@ -23,9 +23,8 @@ import {
   type FavoritesResponse,
   type FsEntry,
   type PreparedArchiveResponse,
-  type ServerInfo,
-  type ServersResponse,
   type ServerWsMessage,
+  type ServersResponse,
   type SortBy,
   type SortDir,
 } from "../../shared/types";
@@ -40,6 +39,7 @@ import {
   reconcileClipboxMutation,
   removeClipboxPaths,
   saveStoredClipboxPaths,
+  syncClipboxDirEntries,
 } from "../clipbox";
 import {
   getColumnFilter,
@@ -65,13 +65,67 @@ import {
 } from "./selection";
 import {
   ApiError,
+  fetchJson,
   isAbortError,
+  postJson,
   triggerDownload,
   uploadWithProgress,
-  useActivities,
+  type useActivities,
 } from "./useActivities";
 
-export { ApiError };
+export function readUrlLocation(): { serverId: string; path: string | null } {
+  const params = new URLSearchParams(window.location.search);
+  return {
+    serverId: params.get("server")?.trim() || LOCAL_SERVER_ID,
+    path: params.get("path"),
+  };
+}
+
+export function writeUrlLocation(path: string | null, serverId: string, replace = false): void {
+  const prev = readUrlLocation();
+  const params = new URLSearchParams(window.location.search);
+  if (path) params.set("path", path);
+  else params.delete("path");
+  if (serverId === LOCAL_SERVER_ID) params.delete("server");
+  else params.set("server", serverId);
+  params.delete("root");
+  const qs = params.toString();
+  const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+  const curState =
+    window.history.state && typeof window.history.state === "object"
+      ? (window.history.state as {
+          ioPath?: string | null;
+          ioServerId?: string;
+          ioPrevPath?: string | null;
+          ioPrevServerId?: string;
+        })
+      : null;
+
+  if (replace) {
+    // replaceState never alters history entry i - 1, so preserve ioPrev* verbatim.
+    window.history.replaceState(
+      {
+        ioPath: path,
+        ioServerId: serverId,
+        ioPrevPath: curState?.ioPrevPath ?? null,
+        ioPrevServerId: curState?.ioPrevServerId ?? LOCAL_SERVER_ID,
+      },
+      "",
+      next,
+    );
+  } else {
+    window.history.pushState(
+      {
+        ioPath: path,
+        ioServerId: serverId,
+        ioPrevPath: prev.path,
+        ioPrevServerId: prev.serverId,
+      },
+      "",
+      next,
+    );
+  }
+}
 
 export interface ListQuery {
   showHidden: boolean;
@@ -115,22 +169,19 @@ export function createStore<T>(initial: T): Store<T> {
 }
 
 export interface ColumnsState {
-  serverId: string;
-  servers: ServerInfo[];
-  serversLoading: boolean;
-  configError?: string;
   columns: DirListing[];
   focused: FsEntry | null;
   activePath: string;
   selection: SelectionState;
   inspectFolder: FsEntry | null;
   filters: ColumnFilters;
-  prefs: ListQuery;
   loading: boolean;
+}
+
+interface FavoritesState {
   favorites: FavoriteEntry[];
-  favoritesLoading: boolean;
-  favoritesError: string | null;
-  clipbox: ClipboxEntry[];
+  loading: boolean;
+  error: string | null;
 }
 
 function buildClipboxStubs(paths: readonly string[]): ClipboxEntry[] {
@@ -141,44 +192,15 @@ function buildClipboxStubs(paths: readonly string[]): ClipboxEntry[] {
   }));
 }
 
-function emptyWorkspaceFields(serverId: string, clipPaths: readonly string[], loading: boolean) {
+export function createInitialColumnsState(loading = false): ColumnsState {
   return {
-    serverId,
-    columns: [] as DirListing[],
-    focused: null as FsEntry | null,
+    columns: [],
+    focused: null,
     activePath: "",
     selection: resetSelection(null),
-    inspectFolder: null as FsEntry | null,
-    filters: {} as ColumnFilters,
+    inspectFolder: null,
+    filters: {},
     loading,
-    favorites: [] as FavoriteEntry[],
-    favoritesLoading: false,
-    favoritesError: null as string | null,
-    clipbox: buildClipboxStubs(clipPaths),
-  };
-}
-
-export function createInitialColumnsState(
-  initialClipboxPaths?: readonly string[],
-  serverId = LOCAL_SERVER_ID,
-): ColumnsState {
-  const clipPaths = initialClipboxPaths ?? loadStoredClipboxPaths(serverId);
-  return {
-    servers: [LOCAL_SERVER],
-    serversLoading: true,
-    prefs: { showHidden: true, sortBy: "name", sortDir: "asc" },
-    ...emptyWorkspaceFields(serverId, clipPaths, true),
-  };
-}
-
-function resetStateForServer(
-  state: ColumnsState,
-  nextServerId: string,
-  initialClipboxPaths: readonly string[] = loadStoredClipboxPaths(nextServerId),
-): ColumnsState {
-  return {
-    ...state,
-    ...emptyWorkspaceFields(nextServerId, initialClipboxPaths, false),
   };
 }
 
@@ -385,21 +407,6 @@ export function applyWatchedDirUpdate(
   const visibleEntries = getColumnVisibleEntries(updated, nextState.filters);
   const validInDir = new Set(visibleEntries.map((e) => e.path));
 
-  if (nextState.clipbox.some((c) => parentDir(c.path) === changedDir)) {
-    const byPath = new Map(updated.entries.map((e) => [e.path, e]));
-    let clipChanged = false;
-    const nextClip = nextState.clipbox.map((c) => {
-      if (parentDir(c.path) !== changedDir) return c;
-      const fresh = byPath.get(c.path);
-      if (!fresh) return c;
-      const candidate: ClipboxEntry = { path: fresh.path, name: fresh.name, entry: fresh };
-      if (areClipboxEntriesEqual([c], [candidate])) return c;
-      clipChanged = true;
-      return candidate;
-    });
-    if (clipChanged) nextState = { ...nextState, clipbox: nextClip };
-  }
-
   // Update or reassign focused entry if it lives inside changedDir.
   if (
     nextState.focused &&
@@ -462,24 +469,6 @@ export function applyWatchedDirUpdate(
   return { state: nextState, refreshInspectPath };
 }
 
-export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
-  if (!res.ok) {
-    const body = (await res.json().catch(() => null)) as { error?: string } | null;
-    throw new ApiError(res.status, body?.error || `Request failed (${res.status})`);
-  }
-  return (await res.json()) as T;
-}
-
-export function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  return fetchJson<T>(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
-  });
-}
-
 function listParams(query: ListQuery, path?: string | null): URLSearchParams {
   const params = new URLSearchParams({
     hidden: query.showHidden ? "1" : "0",
@@ -524,166 +513,240 @@ function stepVerticalEntry(
   return entries[nextIdx];
 }
 
-function readUrlLocation(): { serverId: string; path: string | null } {
-  const params = new URLSearchParams(window.location.search);
+function itemCountLabel(count: number, singular: string, plural: string): string {
+  return count === 1 ? singular : `${count} ${plural}`;
+}
+
+function createAbortSlot(parentSignal: () => AbortSignal) {
+  let current: AbortController | null = null;
   return {
-    serverId: params.get("server")?.trim() || LOCAL_SERVER_ID,
-    path: params.get("path"),
+    abort() {
+      current?.abort();
+      current = null;
+    },
+    start() {
+      current?.abort();
+      const ac = new AbortController();
+      current = ac;
+      const signal = AbortSignal.any([parentSignal(), ac.signal]);
+      return {
+        signal,
+        done: () => {
+          if (current === ac) current = null;
+        },
+      };
+    },
   };
 }
 
-function writeUrlLocation(path: string | null, serverId: string, replace = false) {
-  const prev = readUrlLocation();
-  const params = new URLSearchParams(window.location.search);
-  if (path) params.set("path", path);
-  else params.delete("path");
-  if (serverId === LOCAL_SERVER_ID) params.delete("server");
-  else params.set("server", serverId);
-  params.delete("root");
-  const qs = params.toString();
-  const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
-  const curState =
-    window.history.state && typeof window.history.state === "object"
-      ? (window.history.state as {
-          ioPath?: string | null;
-          ioServerId?: string;
-          ioPrevPath?: string | null;
-          ioPrevServerId?: string;
-        })
-      : null;
-  if (replace) {
-    // replaceState never alters history entry i - 1, so preserve ioPrev* verbatim.
-    window.history.replaceState(
-      {
-        ioPath: path,
-        ioServerId: serverId,
-        ioPrevPath: curState?.ioPrevPath ?? null,
-        ioPrevServerId: curState?.ioPrevServerId ?? LOCAL_SERVER_ID,
-      },
-      "",
-      next,
-    );
-  } else {
-    window.history.pushState(
-      {
-        ioPath: path,
-        ioServerId: serverId,
-        ioPrevPath: prev.path,
-        ioPrevServerId: prev.serverId,
-      },
-      "",
-      next,
-    );
-  }
-}
-
-function createColumnsController({
-  runActivity,
-  setWsConnected,
-}: {
+interface WorkspaceHost {
+  onPrefsChange: (next: ListQuery) => void;
+  onRefreshServers: () => Promise<ServersResponse | null>;
   runActivity: ReturnType<typeof useActivities>["runActivity"];
   setWsConnected: Dispatch<SetStateAction<boolean>>;
-}) {
-  const initialLoc =
-    typeof window !== "undefined" ? readUrlLocation() : { serverId: LOCAL_SERVER_ID, path: null };
-  const store = createStore(createInitialColumnsState(undefined, initialLoc.serverId));
+}
+
+function createWorkspaceController(
+  serverId: string,
+  initialPrefs: ListQuery,
+  hostRef: { current: WorkspaceHost },
+) {
+  const store = createStore(createInitialColumnsState(true));
+  const favoritesStore = createStore<FavoritesState>({
+    favorites: [],
+    loading: false,
+    error: null,
+  });
+  const clipboxStore = createStore<ClipboxEntry[]>(
+    buildClipboxStubs(loadStoredClipboxPaths(serverId)),
+  );
+
+  let prefs = initialPrefs;
+  let sessionAc = new AbortController();
+  const getSessionSignal = () => sessionAc.signal;
+  const navSlot = createAbortSlot(getSessionSignal);
+  const infoSlot = createAbortSlot(getSessionSignal);
+  const favSlot = createAbortSlot(getSessionSignal);
+  const clipSlot = createAbortSlot(getSessionSignal);
+  let favOpSeq = 0;
+  let favAppliedSeq = 0;
+  const watchAcs = new Map<string, AbortController>();
   let ws: WebSocket | null = null;
   let wsCleanup: (() => void) | null = null;
-  let serverSeq = 0;
-  let serversSeq = 0;
-  let navSeq = 0;
-  let chainSeq = 0;
-  let connectAbort: AbortController | null = null;
-  let navAbort: AbortController | null = null;
-  let favSeq = 0;
-  let favAbort: AbortController | null = null;
-  let clipSeq = 0;
-  let clipAbort: AbortController | null = null;
-  const watchSeq = new Map<string, number>();
-  const lastPathByServer = new Map<string, string>();
 
-  const patchServerInfo = (info: ServerInfo) => {
-    store.set((s) => {
-      const idx = s.servers.findIndex((srv) => srv.id === info.id);
-      if (idx === -1) return s;
-      const next = [...s.servers];
-      next[idx] = info;
-      return { ...s, servers: next };
-    });
+  const setPrefs = (next: ListQuery) => {
+    prefs = next;
   };
 
-  const setIfServer = (targetServerId: string, updater: (prev: ColumnsState) => ColumnsState) => {
-    store.set((s) => (s.serverId === targetServerId ? updater(s) : s));
+  const abortWatches = () => {
+    for (const ac of watchAcs.values()) ac.abort();
+    watchAcs.clear();
   };
 
-  const refreshServers = async (): Promise<ServersResponse | null> => {
-    const seq = ++serversSeq;
-    store.set((s) => (s.serversLoading ? s : { ...s, serversLoading: true }));
-    try {
-      const res = await fetchJson<ServersResponse>("/api/servers");
-      if (seq !== serversSeq) return null;
-      store.set((s) => ({
-        ...s,
-        servers: res.servers,
-        serversLoading: false,
-        configError: res.configError,
-      }));
-      return res;
-    } catch {
-      if (seq === serversSeq) {
-        store.set((s) => (s.serversLoading ? { ...s, serversLoading: false } : s));
-      }
-      return null;
-    }
+  const abortNavigation = () => {
+    navSlot.abort();
+    infoSlot.abort();
+  };
+
+  const stopWs = () => {
+    wsCleanup?.();
+    wsCleanup = null;
+    ws = null;
   };
 
   const setInspectFolder = (next: FsEntry | null) => {
     store.set((s) => (s.inspectFolder === next ? s : { ...s, inspectFolder: next }));
   };
 
-  const updateEntry = (updated: FsEntry, opServerId = store.get().serverId) => {
-    setIfServer(opServerId, (s) => applyEntryUpdated(s, updated));
+  const updateEntry = (updated: FsEntry) => {
+    store.set((s) => applyEntryUpdated(s, updated));
   };
 
-  const updateClipbox = (
+  const commitClipbox = (
     nextOrUpdater: ClipboxEntry[] | ((prev: ClipboxEntry[]) => ClipboxEntry[]),
     persist = true,
-    targetServerId = store.get().serverId,
   ) => {
-    const cur = store.get();
-    if (cur.serverId !== targetServerId) return;
-    const prev = cur.clipbox;
+    const prev = clipboxStore.get();
     const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
     if (next === prev || areClipboxEntriesEqual(prev, next)) return;
-    setIfServer(targetServerId, (s) => ({ ...s, clipbox: next }));
+    clipboxStore.set(next);
     if (persist) {
       const prevPaths = prev.map((c) => c.path);
       const nextPaths = next.map((c) => c.path);
       if (prevPaths.length !== nextPaths.length || prevPaths.some((p, i) => p !== nextPaths[i])) {
-        saveStoredClipboxPaths(nextPaths, targetServerId);
+        saveStoredClipboxPaths(nextPaths, serverId);
       }
     }
+  };
+
+  const refreshFavorites = async () => {
+    const req = favSlot.start();
+    const seq = ++favOpSeq;
+
+    favoritesStore.set((s) => ({ ...s, loading: true, error: null }));
+    try {
+      const res = await fetchJson<FavoritesResponse>(apiUrl("/api/favorites", serverId), {
+        signal: req.signal,
+      });
+      if (req.signal.aborted || seq < favAppliedSeq) return;
+      favAppliedSeq = seq;
+      favoritesStore.set({ favorites: res.favorites, loading: false, error: null });
+    } catch (err) {
+      if (isAbortError(err) || req.signal.aborted || seq < favAppliedSeq) return;
+      if (err instanceof ApiError && err.status === 502) {
+        void hostRef.current.onRefreshServers();
+      }
+      favoritesStore.set((s) => ({
+        ...s,
+        loading: false,
+        error: err instanceof Error ? err.message : "Failed to load favorites",
+      }));
+    } finally {
+      req.done();
+    }
+  };
+
+  const toggleFavorites = async (paths: string[], add: boolean) => {
+    if (paths.length === 0) return;
+    favSlot.abort();
+    const seq = ++favOpSeq;
+    const signal = sessionAc.signal;
+
+    try {
+      const res = await fetchJson<FavoritesResponse>(apiUrl("/api/favorites", serverId), {
+        method: add ? "POST" : "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths }),
+        signal,
+      });
+      if (!signal.aborted && seq >= favAppliedSeq) {
+        favAppliedSeq = seq;
+        favoritesStore.set({ favorites: res.favorites, loading: false, error: null });
+      }
+      const verb = add ? "Added" : "Removed";
+      const prep = add ? "to" : "from";
+      toast(`${verb} ${paths.length === 1 ? "" : `${paths.length} `}${prep} favorites`);
+    } catch (err) {
+      if (isAbortError(err)) return;
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : add
+            ? "Failed to add favorite"
+            : "Failed to remove favorite",
+      );
+    }
+  };
+
+  const refreshClipbox = async () => {
+    const paths = clipboxStore.get().map((c) => c.path);
+    if (paths.length === 0) return;
+
+    const req = clipSlot.start();
+    try {
+      const resolved = await Promise.all(
+        paths.map(async (p): Promise<ClipboxEntry> => {
+          try {
+            const entry = await statPath(p, serverId, req.signal);
+            return { path: entry.path, name: entry.name, entry };
+          } catch (err) {
+            if (isAbortError(err)) throw err;
+            return { path: p, name: entryNameFromPath(p), entry: null };
+          }
+        }),
+      );
+      if (!req.signal.aborted) commitClipbox(resolved, true);
+    } catch {
+      // Ignore abort / background refresh errors
+    } finally {
+      req.done();
+    }
+  };
+
+  const toggleClipbox = (entries: FsEntry[], add: boolean) => {
+    const valid = entries.filter((e) => e.path !== "/");
+    if (valid.length === 0) return;
+    clipSlot.abort();
+    commitClipbox((prev) =>
+      add
+        ? addClipboxEntries(prev, valid)
+        : removeClipboxPaths(
+            prev,
+            valid.map((e) => e.path),
+          ),
+    );
+    const label = valid.length === 1 ? "" : `${valid.length} `;
+    toast(add ? `Added ${label}to clipbox` : `Removed ${label}from clipbox`);
+  };
+
+  const removeFromClipbox = (targetPath: string) => {
+    clipSlot.abort();
+    commitClipbox((prev) => removeClipboxPaths(prev, [targetPath]));
+  };
+
+  const clearClipbox = () => {
+    clipSlot.abort();
+    commitClipbox([]);
   };
 
   const openDirColumn = async (
     dirPath: string,
     columnIndex: number,
-    seq: number,
-    signal: AbortSignal,
+    req: ReturnType<typeof navSlot.start>,
     query: ListQuery,
-    targetServerId: string,
   ) => {
     try {
-      const listing = await lsPath(dirPath, query, targetServerId, signal);
-      if (seq !== navSeq || store.get().serverId !== targetServerId) return;
+      const listing = await lsPath(dirPath, query, serverId, req.signal);
+      if (req.signal.aborted) return;
       store.set((s) => finishOpenDir(s, columnIndex, listing));
     } catch (err) {
-      if (seq !== navSeq || store.get().serverId !== targetServerId || isAbortError(err)) return;
+      if (req.signal.aborted || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : "Failed to open folder");
     } finally {
-      if (seq === navSeq && store.get().serverId === targetServerId) {
+      if (!req.signal.aborted) {
         store.set((s) => (s.loading ? { ...s, loading: false } : s));
       }
+      req.done();
     }
   };
 
@@ -696,23 +759,17 @@ function createColumnsController({
     colPath: string | undefined,
     replaceUrl: boolean | undefined,
   ) => {
-    const seq = ++navSeq;
-    const targetServerId = nextState.serverId;
-    navAbort?.abort();
-    navAbort = null;
-
+    abortNavigation();
     store.set(nextState);
 
     if (!entry) {
-      if (colPath) writeUrlLocation(colPath, targetServerId, replaceUrl);
+      if (colPath) writeUrlLocation(colPath, serverId, replaceUrl);
       return Promise.resolve();
     }
-    if (prevFocusedPath !== entry.path) writeUrlLocation(entry.path, targetServerId, replaceUrl);
+    if (prevFocusedPath !== entry.path) writeUrlLocation(entry.path, serverId, replaceUrl);
     if (!needsLs) return Promise.resolve();
 
-    const ac = new AbortController();
-    navAbort = ac;
-    return openDirColumn(entry.path, columnIndex, seq, ac.signal, nextState.prefs, targetServerId);
+    return openDirColumn(entry.path, columnIndex, navSlot.start(), prefs);
   };
 
   const focusEntryInColumn = (
@@ -751,31 +808,22 @@ function createColumnsController({
     },
   ) => {
     const start = store.get();
-    const targetServerId = start.serverId;
-    const query = options?.prefsOverride ?? start.prefs;
+    const query = options?.prefsOverride ?? prefs;
     const prevFocusedNull = start.focused === null;
     const prevActivePath = start.activePath;
-    const myChainSeq = ++chainSeq;
-    const seq = ++navSeq;
-    navAbort?.abort();
 
-    const ac = new AbortController();
-    navAbort = ac;
+    abortNavigation();
+    abortWatches();
+    const req = navSlot.start();
 
-    store.set((s) => ({
-      ...s,
-      ...(options?.prefsOverride ? { prefs: options.prefsOverride } : null),
-      loading: true,
-    }));
+    store.set((s) => (s.loading ? s : { ...s, loading: true }));
 
     try {
       const res = await fetchJson<ColumnsResponse>(
-        apiUrl(`/api/columns?${listParams(query, targetPath)}`, targetServerId),
-        { signal: ac.signal },
+        apiUrl(`/api/columns?${listParams(query, targetPath)}`, serverId),
+        { signal: req.signal },
       );
-      if (seq !== navSeq || myChainSeq !== chainSeq || store.get().serverId !== targetServerId) {
-        return false;
-      }
+      if (req.signal.aborted) return false;
 
       const outcome = applyLoadedChain(store.get(), res, {
         prevFocusedNull,
@@ -788,43 +836,29 @@ function createColumnsController({
       });
 
       store.set(outcome.state);
-      lastPathByServer.set(targetServerId, outcome.urlPath);
-      writeUrlLocation(
-        outcome.urlPath,
-        targetServerId,
-        outcome.truncated ? true : options?.replaceUrl,
-      );
+      writeUrlLocation(outcome.urlPath, serverId, outcome.truncated ? true : options?.replaceUrl);
 
       if (outcome.truncated?.needsLs && outcome.truncated.fallback) {
-        await openDirColumn(
-          outcome.truncated.fallback.path,
-          outcome.truncated.colIdx,
-          seq,
-          ac.signal,
-          query,
-          targetServerId,
-        );
+        await openDirColumn(outcome.truncated.fallback.path, outcome.truncated.colIdx, req, query);
       }
-      return seq === navSeq && myChainSeq === chainSeq && store.get().serverId === targetServerId;
+      return !req.signal.aborted;
     } catch (err) {
-      if (seq !== navSeq || store.get().serverId !== targetServerId || isAbortError(err)) {
-        return false;
-      }
+      if (req.signal.aborted || isAbortError(err)) return false;
       if (err instanceof ApiError && err.status === 502) {
-        void refreshServers();
+        void hostRef.current.onRefreshServers();
       }
       toast.error(err instanceof Error ? err.message : "Failed to load directory");
       return false;
     } finally {
-      if (seq === navSeq && store.get().serverId === targetServerId) {
+      if (!req.signal.aborted) {
         store.set((s) => (s.loading ? { ...s, loading: false } : s));
       }
+      req.done();
     }
   };
 
   const applyPrefs = (next: ListQuery) => {
-    const cur = store.get();
-    const prev = cur.prefs;
+    const prev = prefs;
     if (
       next.showHidden === prev.showHidden &&
       next.sortBy === prev.sortBy &&
@@ -832,10 +866,12 @@ function createColumnsController({
     ) {
       return;
     }
-    if (!cur.activePath) {
-      store.set((s) => ({ ...s, prefs: next }));
-      return;
-    }
+    prefs = next;
+    hostRef.current.onPrefsChange(next);
+
+    const cur = store.get();
+    if (!cur.activePath) return;
+
     if (next.showHidden !== prev.showHidden) {
       const affectedDir = !next.showHidden
         ? resolveHiddenToggle({
@@ -856,146 +892,12 @@ function createColumnsController({
   };
 
   const setShowHidden = (updater: SetStateAction<boolean>) => {
-    const cur = store.get().prefs;
-    const showHidden = typeof updater === "function" ? updater(cur.showHidden) : updater;
-    applyPrefs({ ...cur, showHidden });
+    const showHidden = typeof updater === "function" ? updater(prefs.showHidden) : updater;
+    applyPrefs({ ...prefs, showHidden });
   };
 
-  const setSortBy = (sortBy: SortBy) => {
-    applyPrefs({ ...store.get().prefs, sortBy });
-  };
-
-  const setSortDir = (sortDir: SortDir) => {
-    applyPrefs({ ...store.get().prefs, sortDir });
-  };
-
-  const refreshFavorites = async (targetServerId = store.get().serverId) => {
-    const seq = ++favSeq;
-    favAbort?.abort();
-    const ac = new AbortController();
-    favAbort = ac;
-    setIfServer(targetServerId, (s) => ({ ...s, favoritesLoading: true, favoritesError: null }));
-    try {
-      const res = await fetchJson<FavoritesResponse>(apiUrl("/api/favorites", targetServerId), {
-        signal: ac.signal,
-      });
-      if (seq === favSeq) {
-        setIfServer(targetServerId, (s) => ({
-          ...s,
-          favorites: res.favorites,
-          favoritesLoading: false,
-          favoritesError: null,
-        }));
-      }
-    } catch (err) {
-      if (isAbortError(err) || seq !== favSeq || store.get().serverId !== targetServerId) return;
-      if (err instanceof ApiError && err.status === 502) {
-        void refreshServers();
-      }
-      setIfServer(targetServerId, (s) => ({
-        ...s,
-        favoritesLoading: false,
-        favoritesError: err instanceof Error ? err.message : "Failed to load favorites",
-      }));
-    }
-  };
-
-  const toggleFavorites = async (paths: string[], add: boolean) => {
-    if (paths.length === 0) return;
-    const opServerId = store.get().serverId;
-    const seq = ++favSeq;
-    favAbort?.abort();
-    try {
-      const res = await fetchJson<FavoritesResponse>(apiUrl("/api/favorites", opServerId), {
-        method: add ? "POST" : "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paths }),
-      });
-      if (seq === favSeq) {
-        setIfServer(opServerId, (s) => ({
-          ...s,
-          favorites: res.favorites,
-          favoritesLoading: false,
-          favoritesError: null,
-        }));
-      }
-      const verb = add ? "Added" : "Removed";
-      const prep = add ? "to" : "from";
-      toast(
-        paths.length === 1
-          ? `${verb} ${prep} favorites`
-          : `${verb} ${paths.length} ${prep} favorites`,
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : add
-            ? "Failed to add favorite"
-            : "Failed to remove favorite",
-      );
-    }
-  };
-
-  const refreshClipbox = async (targetServerId = store.get().serverId) => {
-    const cur = store.get();
-    if (cur.serverId !== targetServerId) return;
-    const paths = cur.clipbox.map((c) => c.path);
-    if (paths.length === 0) return;
-    const seq = ++clipSeq;
-    clipAbort?.abort();
-    const ac = new AbortController();
-    clipAbort = ac;
-    try {
-      const resolved = await Promise.all(
-        paths.map(async (p): Promise<ClipboxEntry> => {
-          try {
-            const entry = await statPath(p, targetServerId, ac.signal);
-            return { path: entry.path, name: entry.name, entry };
-          } catch (err) {
-            if (isAbortError(err)) throw err;
-            return { path: p, name: entryNameFromPath(p), entry: null };
-          }
-        }),
-      );
-      if (seq === clipSeq && store.get().serverId === targetServerId) {
-        updateClipbox(resolved, true, targetServerId);
-      }
-    } catch {
-      // Ignore abort / background refresh errors
-    }
-  };
-
-  const toggleClipbox = (entries: FsEntry[], add: boolean) => {
-    const valid = entries.filter((e) => e.path !== "/");
-    if (valid.length === 0) return;
-    clipSeq += 1;
-    clipAbort?.abort();
-    if (add) {
-      updateClipbox((prev) => addClipboxEntries(prev, valid));
-      toast(valid.length === 1 ? "Added to clipbox" : `Added ${valid.length} to clipbox`);
-    } else {
-      updateClipbox((prev) =>
-        removeClipboxPaths(
-          prev,
-          valid.map((e) => e.path),
-        ),
-      );
-      toast(valid.length === 1 ? "Removed from clipbox" : `Removed ${valid.length} from clipbox`);
-    }
-  };
-
-  const removeFromClipbox = (targetPath: string) => {
-    clipSeq += 1;
-    clipAbort?.abort();
-    updateClipbox((prev) => removeClipboxPaths(prev, [targetPath]));
-  };
-
-  const clearClipbox = () => {
-    clipSeq += 1;
-    clipAbort?.abort();
-    updateClipbox([]);
-  };
+  const setSortBy = (sortBy: SortBy) => applyPrefs({ ...prefs, sortBy });
+  const setSortDir = (sortDir: SortDir) => applyPrefs({ ...prefs, sortDir });
 
   const activeColIdx = (cur = store.get()) =>
     resolveActiveColIdx(cur.columns, cur.focused?.path ?? null);
@@ -1193,8 +1095,10 @@ function createColumnsController({
     if (!col) return;
     const visiblePaths = getColumnVisibleEntries(col, cur.filters).map((e) => e.path);
     if (!visiblePaths.includes(cur.focused.path)) return;
-    const nextSelection = toggleSelectionPath(cur.selection, cur.focused.path, visiblePaths);
-    store.set((s) => ({ ...s, selection: nextSelection }));
+    store.set((s) => ({
+      ...s,
+      selection: toggleSelectionPath(cur.selection, cur.focused!.path, visiblePaths),
+    }));
   };
 
   const resetSelectionToFocused = () => {
@@ -1251,45 +1155,39 @@ function createColumnsController({
   };
 
   const openFolderInfo = async (dirPath: string) => {
-    const opServerId = store.get().serverId;
     if (store.get().inspectFolder?.path === dirPath) {
       setInspectFolder(null);
       return;
     }
-    const seqAtStart = navSeq;
+    const req = infoSlot.start();
     try {
-      const entry = await statPath(dirPath, opServerId);
-      if (navSeq === seqAtStart && store.get().serverId === opServerId) setInspectFolder(entry);
+      const entry = await statPath(dirPath, serverId, req.signal);
+      if (!req.signal.aborted) setInspectFolder(entry);
     } catch (err) {
+      if (req.signal.aborted || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : "Failed to load folder info");
+    } finally {
+      req.done();
     }
   };
 
   const handleWatchedDirChange = async (
     changedDir: string,
-    opServerId = store.get().serverId,
     retryOnChildChange = true,
   ): Promise<void> => {
     const start = store.get();
-    if (start.serverId !== opServerId) return;
     const startIdx = start.columns.findIndex((c) => c.path === changedDir);
     if (startIdx === -1) return;
 
-    const dirSeq = (watchSeq.get(changedDir) ?? 0) + 1;
-    watchSeq.set(changedDir, dirSeq);
-    const myChainSeq = chainSeq;
+    watchAcs.get(changedDir)?.abort();
+    const ac = new AbortController();
+    watchAcs.set(changedDir, ac);
+    const signal = AbortSignal.any([sessionAc.signal, ac.signal]);
     const childPathAtStart = start.columns[startIdx + 1]?.path;
-    const query = start.prefs;
 
     try {
-      const updated = await lsPath(changedDir, query, opServerId);
-      if (
-        watchSeq.get(changedDir) !== dirSeq ||
-        myChainSeq !== chainSeq ||
-        store.get().serverId !== opServerId
-      ) {
-        return;
-      }
+      const updated = await lsPath(changedDir, prefs, serverId, signal);
+      if (signal.aborted) return;
 
       const latest = store.get();
       const idx = latest.columns.findIndex((c) => c.path === changedDir);
@@ -1299,29 +1197,27 @@ function createColumnsController({
       if (childCol && !updated.entries.some((e) => e.path === childCol.path && isDirEntry(e))) {
         // Re-sync if user opened a different child column while lsPath was in flight.
         if (retryOnChildChange && childCol.path !== childPathAtStart) {
-          return handleWatchedDirChange(changedDir, opServerId, false);
+          return handleWatchedDirChange(changedDir, false);
         }
         const stillExists =
-          !latest.prefs.showHidden && childCol.name.startsWith(".")
-            ? await statPath(childCol.path, opServerId)
+          !prefs.showHidden && childCol.name.startsWith(".")
+            ? await statPath(childCol.path, serverId, signal)
                 .then((st) => isDirEntry(st))
-                .catch(() => false)
+                .catch((err) => {
+                  if (isAbortError(err)) throw err;
+                  return false;
+                })
             : false;
-        if (
-          watchSeq.get(changedDir) !== dirSeq ||
-          myChainSeq !== chainSeq ||
-          store.get().serverId !== opServerId
-        ) {
-          return;
-        }
+        if (signal.aborted) return;
         if (!stillExists) {
           await loadChain(changedDir, { replaceUrl: true });
           return;
         }
       }
 
+      commitClipbox((prev) => syncClipboxDirEntries(prev, changedDir, updated.entries));
+
       const current = store.get();
-      if (current.serverId !== opServerId) return;
       const outcome = applyWatchedDirUpdate(current, changedDir, updated);
       if (!outcome) return;
 
@@ -1342,56 +1238,32 @@ function createColumnsController({
 
       if (outcome.refreshInspectPath) {
         const targetPath = outcome.refreshInspectPath;
-        void statPath(targetPath, opServerId)
-          .then((full) => {
-            if (
-              watchSeq.get(changedDir) === dirSeq &&
-              myChainSeq === chainSeq &&
-              store.get().serverId === opServerId
-            ) {
-              store.set((s) => applyEntryUpdated(s, full));
-            }
-          })
-          .catch((err) => {
-            if (
-              err instanceof ApiError &&
-              err.status === 404 &&
-              watchSeq.get(changedDir) === dirSeq &&
-              myChainSeq === chainSeq &&
-              store.get().serverId === opServerId
-            ) {
-              store.set((s) =>
-                s.inspectFolder?.path === targetPath ? { ...s, inspectFolder: null } : s,
-              );
-            }
-          });
+        try {
+          const full = await statPath(targetPath, serverId, signal);
+          if (!signal.aborted) store.set((s) => applyEntryUpdated(s, full));
+        } catch (err) {
+          if (isAbortError(err) || signal.aborted) return;
+          if (err instanceof ApiError && err.status === 404) {
+            store.set((s) =>
+              s.inspectFolder?.path === targetPath ? { ...s, inspectFolder: null } : s,
+            );
+          }
+        }
       }
-    } catch {
-      if (
-        watchSeq.get(changedDir) !== dirSeq ||
-        myChainSeq !== chainSeq ||
-        store.get().serverId !== opServerId
-      ) {
-        return;
-      }
+    } catch (err) {
+      if (signal.aborted || isAbortError(err)) return;
       const active = store.get().activePath;
       if (active) void loadChain(active, { replaceUrl: true });
+    } finally {
+      if (watchAcs.get(changedDir) === ac) watchAcs.delete(changedDir);
     }
   };
 
-  const applyMutation = async (
-    { dirs, selectPath, removedPaths }: MutationResult,
-    opServerId = store.get().serverId,
-  ) => {
-    if (store.get().serverId !== opServerId) return;
-    if (removedPaths?.length && store.get().clipbox.length > 0) {
-      clipSeq += 1;
-      clipAbort?.abort();
-      updateClipbox(
-        (prev) => reconcileClipboxMutation(prev, { selectPath, removedPaths }),
-        true,
-        opServerId,
-      );
+  const applyMutation = async ({ dirs, selectPath, removedPaths }: MutationResult) => {
+    if (sessionAc.signal.aborted) return;
+    if (removedPaths?.length && clipboxStore.get().length > 0) {
+      clipSlot.abort();
+      commitClipbox((prev) => reconcileClipboxMutation(prev, { selectPath, removedPaths }));
     }
     if (selectPath) {
       await loadChain(selectPath, { replaceUrl: true, revealSelected: true });
@@ -1402,25 +1274,68 @@ function createColumnsController({
       await loadChain(parentDir(hit), { replaceUrl: true });
       return;
     }
-    await Promise.all([...new Set(dirs)].map((d) => handleWatchedDirChange(d, opServerId)));
+    await Promise.all([...new Set(dirs)].map((d) => handleWatchedDirChange(d)));
+  };
+
+  const runEntryOp = async <T>({
+    entries,
+    summary,
+    errorLabel,
+    endpoint,
+    onSuccess,
+    extraFailureDirs,
+  }: {
+    entries: readonly FsEntry[];
+    summary: string;
+    errorLabel: string;
+    endpoint: string;
+    onSuccess: (
+      value: T,
+      targetPaths: string[],
+    ) => { toastMessage: string; selectPath?: string; removedPaths?: string[] };
+    extraFailureDirs?: (targetPaths: string[]) => string[];
+  }) => {
+    if (entries.length === 0) return;
+    const targetPaths = entries.map((e) => e.path);
+    const dirs = entries.map((e) => parentDir(e.path));
+
+    const res = await hostRef.current.runActivity({
+      summary,
+      errorLabel,
+      run: ({ signal }) => postJson<T>(apiUrl(endpoint, serverId), { paths: targetPaths }, signal),
+    });
+
+    if (res.ok) {
+      const outcome = onSuccess(res.value, targetPaths);
+      toast(outcome.toastMessage);
+      if (!sessionAc.signal.aborted) {
+        await applyMutation({
+          dirs,
+          selectPath: outcome.selectPath,
+          removedPaths: outcome.removedPaths,
+        });
+      }
+      return;
+    }
+
+    if (!sessionAc.signal.aborted) {
+      const extraDirs = extraFailureDirs?.(targetPaths) ?? [];
+      await applyMutation({ dirs: [...dirs, ...extraDirs] });
+    }
   };
 
   const uploadFiles = async (dirPath: string, files: FileList | File[]) => {
     const list = Array.from(files);
     if (list.length === 0) return;
-    const opServerId = store.get().serverId;
-
     const form = new FormData();
     form.set("dir", dirPath);
     for (const file of list) form.append("files", file);
-    const summary =
-      list.length === 1 ? `Uploading ${list[0]!.name}` : `Uploading ${list.length} files`;
 
-    const res = await runActivity({
-      summary,
+    const res = await hostRef.current.runActivity({
+      summary: list.length === 1 ? `Uploading ${list[0]!.name}` : `Uploading ${list.length} files`,
       errorLabel: "Upload failed",
       run: ({ signal, setProgress }) =>
-        uploadWithProgress<{ uploaded: FsEntry[] }>(apiUrl("/api/upload", opServerId), form, {
+        uploadWithProgress<{ uploaded: FsEntry[] }>(apiUrl("/api/upload", serverId), form, {
           signal,
           onProgress: setProgress,
         }),
@@ -1433,73 +1348,81 @@ function createColumnsController({
           : `Uploaded ${res.value.uploaded.length} files`,
       );
     }
-    await applyMutation({ dirs: [dirPath] }, opServerId);
+    if (!sessionAc.signal.aborted) await applyMutation({ dirs: [dirPath] });
   };
 
-  const duplicateEntries = async (entries: FsEntry[]) => {
-    if (entries.length === 0) return;
-    const opServerId = store.get().serverId;
-    const targetPaths = entries.map((e) => e.path);
-    const dirs = entries.map((e) => parentDir(e.path));
-    const summary =
-      entries.length === 1
-        ? `Duplicating ${entries[0]!.name}`
-        : `Duplicating ${entries.length} items`;
-
-    const res = await runActivity({
-      summary,
+  const duplicateEntries = (entries: FsEntry[]) =>
+    runEntryOp<{ entries: FsEntry[] }>({
+      entries,
+      summary: `Duplicating ${itemCountLabel(entries.length, entries[0]?.name ?? "", "items")}`,
       errorLabel: "Duplicate failed",
-      run: ({ signal }) =>
-        postJson<{ entries: FsEntry[] }>(
-          apiUrl("/api/copy", opServerId),
-          { paths: targetPaths },
-          signal,
-        ),
+      endpoint: "/api/copy",
+      onSuccess: (val) => ({
+        toastMessage:
+          entries.length === 1
+            ? `Duplicated as ${val.entries[0]?.name ?? entries[0]!.name}`
+            : `Duplicated ${entries.length} items`,
+        selectPath:
+          entries.length === 1 && store.get().focused?.path === entries[0]!.path
+            ? val.entries[0]?.path
+            : undefined,
+      }),
     });
 
-    if (res.ok) {
-      toast(
-        entries.length === 1
-          ? `Duplicated as ${res.value.entries[0]?.name ?? entries[0]!.name}`
-          : `Duplicated ${entries.length} items`,
-      );
-      const canSelect =
-        store.get().serverId === opServerId &&
-        entries.length === 1 &&
-        store.get().focused?.path === entries[0]!.path;
-      await applyMutation(
-        {
-          dirs,
-          selectPath: canSelect ? res.value.entries[0]?.path : undefined,
-        },
-        opServerId,
-      );
-      return;
-    }
+  const deleteEntries = (entries: FsEntry[]) =>
+    runEntryOp<{ ok: boolean }>({
+      entries,
+      summary: `Deleting ${itemCountLabel(entries.length, entries[0]?.name ?? "", "items")}`,
+      errorLabel: "Delete failed",
+      endpoint: "/api/delete",
+      onSuccess: (_, targetPaths) => ({
+        toastMessage: `Deleted ${itemCountLabel(entries.length, entries[0]?.name ?? "", "items")}`,
+        removedPaths: targetPaths,
+      }),
+      extraFailureDirs: (targetPaths) =>
+        store
+          .get()
+          .columns.filter((c) => targetPaths.some((t) => isPathWithinRoot(c.path, t)))
+          .map((c) => c.path),
+    });
 
-    await applyMutation({ dirs }, opServerId);
-  };
+  const compressEntries = (entries: FsEntry[]) =>
+    runEntryOp<FsEntry>({
+      entries,
+      summary: `Compressing ${itemCountLabel(entries.length, entries[0]?.name ?? "", "items")}`,
+      errorLabel: "Compress failed",
+      endpoint: "/api/compress",
+      onSuccess: (val) => ({ toastMessage: `Compressed to ${val.name}` }),
+    });
+
+  const unzipEntries = (entries: FsEntry[]) =>
+    runEntryOp<{ entries: FsEntry[] }>({
+      entries,
+      summary: `Unzipping ${itemCountLabel(entries.length, entries[0]?.name ?? "", "archives")}`,
+      errorLabel: "Unzip failed",
+      endpoint: "/api/unzip",
+      onSuccess: (val) => ({
+        toastMessage:
+          val.entries.length === 1
+            ? `Unzipped to ${val.entries[0]!.name}`
+            : `Unzipped ${val.entries.length} archives`,
+      }),
+    });
 
   const applyClipbox = async (mode: "copy" | "move", destDir: string) => {
-    const opServerId = store.get().serverId;
-    const paths = store.get().clipbox.map((c) => c.path);
+    const paths = clipboxStore.get().map((c) => c.path);
     if (paths.length === 0) return;
     if (mode === "move" ? !canMoveClipboxTo(paths, destDir) : !canCopyClipboxTo(paths, destDir)) {
       return;
     }
 
     const activeVerb = mode === "move" ? "Moving" : "Copying";
-    const summary =
-      paths.length === 1
-        ? `${activeVerb} ${entryNameFromPath(paths[0]!)}`
-        : `${activeVerb} ${paths.length} items`;
-
-    const res = await runActivity({
-      summary,
+    const res = await hostRef.current.runActivity({
+      summary: `${activeVerb} ${itemCountLabel(paths.length, entryNameFromPath(paths[0]!), "items")}`,
       errorLabel: `${mode === "move" ? "Move" : "Copy"} failed`,
       run: ({ signal }) =>
         postJson<{ entries: FsEntry[] }>(
-          apiUrl(mode === "move" ? "/api/move" : "/api/copy", opServerId),
+          apiUrl(mode === "move" ? "/api/move" : "/api/copy", serverId),
           { paths, destDir },
           signal,
         ),
@@ -1507,16 +1430,14 @@ function createColumnsController({
 
     const commitMove = (moved: string[]) => {
       if (moved.length === 0) return undefined;
-      if (store.get().serverId === opServerId) {
-        clipSeq += 1;
-        clipAbort?.abort();
-        updateClipbox((prev) => removeClipboxPaths(prev, moved), true, opServerId);
+      if (!sessionAc.signal.aborted) {
+        clipSlot.abort();
+        commitClipbox((prev) => removeClipboxPaths(prev, moved));
       } else {
-        const stored = loadStoredClipboxPaths(opServerId);
         const removeSet = new Set(moved);
         saveStoredClipboxPaths(
-          stored.filter((p) => !removeSet.has(p)),
-          opServerId,
+          loadStoredClipboxPaths(serverId).filter((p) => !removeSet.has(p)),
+          serverId,
         );
       }
       return moved.filter((p) => parentDir(p) !== destDir);
@@ -1529,13 +1450,13 @@ function createColumnsController({
           ? `${doneVerb} to ${destDir}`
           : `${doneVerb} ${paths.length} items to ${destDir}`,
       );
-      await applyMutation(
-        {
+      const removedPaths = mode === "move" ? commitMove(paths) : undefined;
+      if (!sessionAc.signal.aborted) {
+        await applyMutation({
           dirs: mode === "move" ? [...paths.map(parentDir), destDir] : [destDir],
-          removedPaths: mode === "move" ? commitMove(paths) : undefined,
-        },
-        opServerId,
-      );
+          removedPaths,
+        });
+      }
       return;
     }
 
@@ -1549,7 +1470,7 @@ function createColumnsController({
         await Promise.all(
           paths.map(async (p) => {
             try {
-              await statPath(p, opServerId);
+              await statPath(p, serverId);
               return null;
             } catch (err) {
               return err instanceof ApiError && err.status === 404 ? p : null;
@@ -1560,21 +1481,17 @@ function createColumnsController({
       movedPaths = commitMove(missing);
     }
 
-    if (!isPreflight) {
-      await applyMutation(
-        {
-          dirs: mode === "move" ? [...paths.map(parentDir), destDir] : [destDir],
-          removedPaths: movedPaths,
-        },
-        opServerId,
-      );
+    if (!isPreflight && !sessionAc.signal.aborted) {
+      await applyMutation({
+        dirs: mode === "move" ? [...paths.map(parentDir), destDir] : [destDir],
+        removedPaths: movedPaths,
+      });
     }
   };
 
   const downloadArchive = async (paths: string[]) => {
     const uniquePaths = [...new Set(paths)].filter((p) => p && p !== "/");
     if (uniquePaths.length === 0) return;
-    const opServerId = store.get().serverId;
 
     const baseName =
       uniquePaths.length === 1
@@ -1582,12 +1499,12 @@ function createColumnsController({
         : entryNameFromPath(parentDir(uniquePaths[0]!));
     const zipBase = baseName && baseName !== "/" ? baseName : "archive";
 
-    const res = await runActivity({
+    const res = await hostRef.current.runActivity({
       summary: `Preparing ${zipBase}.zip`,
       errorLabel: "Failed to prepare archive",
       run: async ({ signal }) => {
         const prepared = await postJson<PreparedArchiveResponse>(
-          apiUrl("/api/archive/prepare", opServerId),
+          apiUrl("/api/archive/prepare", serverId),
           { paths: uniquePaths },
           signal,
         );
@@ -1597,124 +1514,11 @@ function createColumnsController({
     });
 
     if (res.ok) {
-      triggerDownload(archiveDownloadUrl(res.value.id, opServerId), res.value.filename);
+      triggerDownload(archiveDownloadUrl(res.value.id, serverId), res.value.filename);
     }
   };
 
-  const deleteEntries = async (entries: FsEntry[]) => {
-    if (entries.length === 0) return;
-    const opServerId = store.get().serverId;
-    const targetPaths = entries.map((e) => e.path);
-    const parentDirs = entries.map((e) => parentDir(e.path));
-    const summary =
-      entries.length === 1 ? `Deleting ${entries[0]!.name}` : `Deleting ${entries.length} items`;
-
-    const res = await runActivity({
-      summary,
-      errorLabel: "Delete failed",
-      run: ({ signal }) =>
-        postJson<{ ok: boolean }>(
-          apiUrl("/api/delete", opServerId),
-          { paths: targetPaths },
-          signal,
-        ),
-    });
-
-    if (res.ok) {
-      toast(
-        entries.length === 1 ? `Deleted ${entries[0]!.name}` : `Deleted ${entries.length} items`,
-      );
-      await applyMutation({ dirs: parentDirs, removedPaths: targetPaths }, opServerId);
-      return;
-    }
-
-    const openTargets =
-      store.get().serverId === opServerId
-        ? store
-            .get()
-            .columns.filter((c) => targetPaths.some((t) => isPathWithinRoot(c.path, t)))
-            .map((c) => c.path)
-        : [];
-    await applyMutation({ dirs: [...parentDirs, ...openTargets] }, opServerId);
-  };
-
-  const compressEntries = async (entries: FsEntry[]) => {
-    if (entries.length === 0) return;
-    const opServerId = store.get().serverId;
-    const targetPaths = entries.map((e) => e.path);
-    const dirs = entries.map((e) => parentDir(e.path));
-    const summary =
-      entries.length === 1
-        ? `Compressing ${entries[0]!.name}`
-        : `Compressing ${entries.length} items`;
-
-    const res = await runActivity({
-      summary,
-      errorLabel: "Compress failed",
-      run: ({ signal }) =>
-        postJson<FsEntry>(apiUrl("/api/compress", opServerId), { paths: targetPaths }, signal),
-    });
-
-    if (res.ok) toast(`Compressed to ${res.value.name}`);
-    await applyMutation({ dirs }, opServerId);
-  };
-
-  const unzipEntries = async (entries: FsEntry[]) => {
-    if (entries.length === 0) return;
-    const opServerId = store.get().serverId;
-    const targetPaths = entries.map((e) => e.path);
-    const dirs = entries.map((e) => parentDir(e.path));
-    const summary =
-      entries.length === 1
-        ? `Unzipping ${entries[0]!.name}`
-        : `Unzipping ${entries.length} archives`;
-
-    const res = await runActivity({
-      summary,
-      errorLabel: "Unzip failed",
-      run: ({ signal }) =>
-        postJson<{ entries: FsEntry[] }>(
-          apiUrl("/api/unzip", opServerId),
-          { paths: targetPaths },
-          signal,
-        ),
-    });
-
-    if (res.ok) {
-      toast(
-        res.value.entries.length === 1
-          ? `Unzipped to ${res.value.entries[0]!.name}`
-          : `Unzipped ${res.value.entries.length} archives`,
-      );
-    }
-    await applyMutation({ dirs }, opServerId);
-  };
-
-  const stopWs = () => {
-    wsCleanup?.();
-    wsCleanup = null;
-    ws = null;
-  };
-
-  const cancelInFlight = () => {
-    serverSeq += 1;
-    navSeq += 1;
-    chainSeq += 1;
-    favSeq += 1;
-    clipSeq += 1;
-    connectAbort?.abort();
-    connectAbort = null;
-    navAbort?.abort();
-    navAbort = null;
-    favAbort?.abort();
-    favAbort = null;
-    clipAbort?.abort();
-    clipAbort = null;
-    watchSeq.clear();
-    stopWs();
-  };
-
-  const startWsFor = (targetServerId: string) => {
+  const startWs = () => {
     stopWs();
     let closed = false;
     let hasConnectedOnce = false;
@@ -1732,36 +1536,34 @@ function createColumnsController({
     };
 
     const connect = () => {
-      if (closed || store.get().serverId !== targetServerId) return;
+      if (closed || sessionAc.signal.aborted) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const socket = new WebSocket(
-        `${proto}//${window.location.host}${apiUrl("/ws", targetServerId)}`,
-      );
+      const socket = new WebSocket(`${proto}//${window.location.host}${apiUrl("/ws", serverId)}`);
       ws = socket;
 
       socket.onopen = () => {
-        if (closed || store.get().serverId !== targetServerId) {
+        if (closed || sessionAc.signal.aborted) {
           socket.close();
           return;
         }
         retryDelay = 400;
-        setWsConnected(true);
+        hostRef.current.setWsConnected(true);
         sendWatchedDirs(socket);
         if (hasConnectedOnce) {
           const active = store.get().activePath;
           if (active) void loadChain(active, { replaceUrl: true });
-          void refreshFavorites(targetServerId);
-          void refreshClipbox(targetServerId);
+          void refreshFavorites();
+          void refreshClipbox();
         }
         hasConnectedOnce = true;
       };
 
       socket.onmessage = (ev) => {
-        if (closed || store.get().serverId !== targetServerId) return;
+        if (closed || sessionAc.signal.aborted) return;
         try {
           const msg = JSON.parse(String(ev.data)) as ServerWsMessage;
-          if (msg.type === "changed") void handleWatchedDirChange(msg.dir, targetServerId);
-          else if (msg.type === "favoritesChanged") void refreshFavorites(targetServerId);
+          if (msg.type === "changed") void handleWatchedDirChange(msg.dir);
+          else if (msg.type === "favoritesChanged") void refreshFavorites();
         } catch {
           // ignore malformed event
         }
@@ -1769,16 +1571,16 @@ function createColumnsController({
 
       socket.onclose = () => {
         if (ws === socket) ws = null;
-        if (closed || store.get().serverId !== targetServerId) return;
-        setWsConnected(false);
-        if (targetServerId === LOCAL_SERVER_ID) {
+        if (closed || sessionAc.signal.aborted) return;
+        hostRef.current.setWsConnected(false);
+        if (serverId === LOCAL_SERVER_ID) {
           scheduleReconnect();
           return;
         }
-        void refreshServers().then((res) => {
-          if (closed || store.get().serverId !== targetServerId) return;
+        void hostRef.current.onRefreshServers().then((res) => {
+          if (closed || sessionAc.signal.aborted) return;
           if (res) {
-            const srv = res.servers.find((item) => item.id === targetServerId);
+            const srv = res.servers.find((item) => item.id === serverId);
             if (!srv || srv.status !== "connected") return;
           }
           scheduleReconnect();
@@ -1807,172 +1609,74 @@ function createColumnsController({
     };
   };
 
-  const loadServerWorkspace = (
-    targetServerId: string,
-    targetPath: string | null,
-    clearFilter = false,
-  ) => {
-    startWsFor(targetServerId);
-    void loadChain(targetPath, { replaceUrl: true, clearFilter });
-    void refreshFavorites(targetServerId);
-    void refreshClipbox(targetServerId);
-  };
-
-  const connectRemoteServer = async (
-    target: ServerInfo,
-    myServerSeq: number,
-    toastOnError = false,
-  ): Promise<boolean> => {
-    patchServerInfo({ ...target, status: "connecting", error: undefined });
-    const ac = new AbortController();
-    connectAbort = ac;
-    try {
-      const res = await fetchJson<{ server: ServerInfo }>(
-        `/api/servers/${encodeURIComponent(target.id)}/connect`,
-        { method: "POST", signal: ac.signal },
-      );
-      if (myServerSeq !== serverSeq) return false;
-      patchServerInfo(res.server);
-      if (res.server.status !== "connected") {
-        if (toastOnError) {
-          toast.error(res.server.error || `Unable to connect to ${res.server.name}`);
-        }
-        return false;
-      }
-      return true;
-    } catch (err) {
-      if (myServerSeq !== serverSeq || isAbortError(err)) return false;
-      const message = err instanceof Error ? err.message : "Failed to connect";
-      patchServerInfo({ ...target, status: "error", error: message });
-      if (toastOnError) toast.error(message);
-      return false;
-    } finally {
-      if (connectAbort === ac) connectAbort = null;
-    }
-  };
-
-  const activateServer = async (
-    nextServerId: string,
-    targetPath: string | null,
-    {
-      replaceUrl = false,
-      rememberCurrent = true,
-    }: { replaceUrl?: boolean; rememberCurrent?: boolean } = {},
-  ) => {
-    const prev = store.get();
-    if (rememberCurrent && prev.activePath) {
-      lastPathByServer.set(prev.serverId, prev.activePath);
+  const syncConnection = ({
+    serverReady,
+    initialPath,
+    clearFilterOnInit,
+  }: {
+    serverReady: boolean;
+    initialPath: string | null;
+    clearFilterOnInit: boolean;
+  }) => {
+    if (!serverReady) {
+      stopWs();
+      abortNavigation();
+      abortWatches();
+      favSlot.abort();
+      clipSlot.abort();
+      store.set((s) => (s.loading ? { ...s, loading: false } : s));
+      return () => {};
     }
 
-    cancelInFlight();
-    const myServerSeq = serverSeq;
-    setWsConnected(true);
+    startWs();
+    const active = store.get().activePath;
+    void loadChain(active || initialPath, {
+      replaceUrl: true,
+      clearFilter: active ? false : clearFilterOnInit,
+    });
+    void refreshFavorites();
+    void refreshClipbox();
 
-    store.set((s) => resetStateForServer(s, nextServerId));
-    writeUrlLocation(targetPath, nextServerId, replaceUrl);
-
-    if (store.get().serversLoading || !store.get().servers.some((srv) => srv.id === nextServerId)) {
-      await refreshServers();
-      if (myServerSeq !== serverSeq) return;
-    }
-
-    const target = store.get().servers.find((srv) => srv.id === nextServerId);
-    if (!target) return;
-
-    if (target.kind === "ssh" && target.status !== "connected") {
-      if (!(await connectRemoteServer(target, myServerSeq))) return;
-    }
-
-    if (myServerSeq !== serverSeq) return;
-    loadServerWorkspace(nextServerId, targetPath ?? target.defaultPath ?? null, true);
-  };
-
-  const reconnectServer = async (targetServerId = store.get().serverId) => {
-    if (targetServerId !== store.get().serverId) {
-      await switchServer(targetServerId);
-      return;
-    }
-    const cur = store.get();
-    if (cur.columns.length === 0) {
-      const targetPath = readUrlLocation().path ?? lastPathByServer.get(targetServerId) ?? null;
-      await activateServer(targetServerId, targetPath, {
-        replaceUrl: true,
-        rememberCurrent: false,
-      });
-      return;
-    }
-
-    const target = cur.servers.find((srv) => srv.id === targetServerId);
-    if (!target) return;
-    const myServerSeq = ++serverSeq;
-    connectAbort?.abort();
-    if (!(await connectRemoteServer(target, myServerSeq, true))) return;
-    loadServerWorkspace(targetServerId, store.get().activePath || null);
-  };
-
-  const switchServer = async (nextServerId: string) => {
-    const cur = store.get();
-    if (nextServerId === cur.serverId) {
-      const active = cur.servers.find((s) => s.id === nextServerId);
-      if (active && active.status !== "connected" && active.status !== "connecting") {
-        await reconnectServer(nextServerId);
-      }
-      return;
-    }
-    const target = cur.servers.find((s) => s.id === nextServerId);
-    const nextPath = lastPathByServer.get(nextServerId) ?? target?.defaultPath ?? null;
-    await activateServer(nextServerId, nextPath, { replaceUrl: false, rememberCurrent: true });
-  };
-
-  const init = () => {
-    const initial = readUrlLocation();
-    if (initial.serverId === LOCAL_SERVER_ID) {
-      void refreshServers();
-      loadServerWorkspace(LOCAL_SERVER_ID, initial.path);
-    } else {
-      void activateServer(initial.serverId, initial.path, {
-        replaceUrl: true,
-        rememberCurrent: false,
-      });
-    }
     return () => {
-      serversSeq += 1;
-      cancelInFlight();
+      stopWs();
+      abortNavigation();
+      abortWatches();
+      favSlot.abort();
+      clipSlot.abort();
     };
   };
 
-  const bindWindowListeners = () => {
+  const startSession = () => {
+    sessionAc = new AbortController();
+    const onPopState = () => {
+      const loc = readUrlLocation();
+      if (loc.serverId !== serverId) return;
+      void loadChain(loc.path, { replaceUrl: true, clearFilter: true });
+    };
     const onStorage = (ev: StorageEvent) => {
-      const sid = store.get().serverId;
-      if (ev.key !== null && ev.key !== clipboxStorageKey(sid)) return;
-      const paths = loadStoredClipboxPaths(sid);
-      const prev = store.get().clipbox;
+      if (ev.key !== null && ev.key !== clipboxStorageKey(serverId)) return;
+      const paths = loadStoredClipboxPaths(serverId);
+      const prev = clipboxStore.get();
       if (paths.length === prev.length && paths.every((p, i) => p === prev[i]!.path)) return;
-      clipSeq += 1;
-      clipAbort?.abort();
+      clipSlot.abort();
       const byPath = new Map(prev.map((c) => [c.path, c]));
       const next = paths.map(
         (p) => byPath.get(p) ?? { path: p, name: entryNameFromPath(p), entry: null },
       );
-      updateClipbox(next, false, sid);
-      if (next.some((c) => c.entry === null)) void refreshClipbox(sid);
+      commitClipbox(next, false);
+      if (next.some((c) => c.entry === null)) void refreshClipbox();
     };
-    const onPopState = () => {
-      const loc = readUrlLocation();
-      if (loc.serverId !== store.get().serverId) {
-        void activateServer(loc.serverId, loc.path, {
-          replaceUrl: true,
-          rememberCurrent: false,
-        });
-        return;
-      }
-      void loadChain(loc.path, { replaceUrl: true, clearFilter: true });
-    };
-    window.addEventListener("storage", onStorage);
     window.addEventListener("popstate", onPopState);
+    window.addEventListener("storage", onStorage);
     return () => {
-      window.removeEventListener("storage", onStorage);
       window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("storage", onStorage);
+      sessionAc.abort();
+      abortNavigation();
+      abortWatches();
+      favSlot.abort();
+      clipSlot.abort();
+      stopWs();
     };
   };
 
@@ -1983,13 +1687,13 @@ function createColumnsController({
 
   return {
     store,
-    init,
-    bindWindowListeners,
+    favoritesStore,
+    clipboxStore,
+    setPrefs,
+    startSession,
+    syncConnection,
     syncWatchedDirs,
     actions: {
-      refreshServers,
-      switchServer,
-      reconnectServer,
       setInspectFolder,
       openFolderInfo,
       refreshFavorites,
@@ -2026,37 +1730,67 @@ function createColumnsController({
   };
 }
 
-export function useColumns() {
-  const { activities, runActivity, cancelActivity } = useActivities();
+export function useColumns({
+  serverId,
+  serverReady,
+  initialPath,
+  clearFilterOnInit,
+  prefs,
+  onPrefsChange,
+  onRefreshServers,
+  onActivePathChange,
+  runActivity,
+}: {
+  serverId: string;
+  serverReady: boolean;
+  initialPath: string | null;
+  clearFilterOnInit: boolean;
+  prefs: ListQuery;
+  onPrefsChange: (next: ListQuery) => void;
+  onRefreshServers: () => Promise<ServersResponse | null>;
+  onActivePathChange: (activePath: string, hasColumns: boolean) => void;
+  runActivity: ReturnType<typeof useActivities>["runActivity"];
+}) {
   const [wsConnected, setWsConnected] = useState(true);
-  const [ctrl] = useState(() => createColumnsController({ runActivity, setWsConnected }));
-  const state = useSyncExternalStore(ctrl.store.subscribe, ctrl.store.get);
+  const host: WorkspaceHost = { onPrefsChange, onRefreshServers, runActivity, setWsConnected };
+  const hostRef = useRef(host);
+  hostRef.current = host;
 
-  useEffect(() => ctrl.init(), [ctrl]);
-  useEffect(() => ctrl.bindWindowListeners(), [ctrl]);
+  const [ctrl] = useState(() => createWorkspaceController(serverId, prefs, hostRef));
+  ctrl.setPrefs(prefs);
+
+  const state = useSyncExternalStore(ctrl.store.subscribe, ctrl.store.get);
+  const favState = useSyncExternalStore(ctrl.favoritesStore.subscribe, ctrl.favoritesStore.get);
+  const clipbox = useSyncExternalStore(ctrl.clipboxStore.subscribe, ctrl.clipboxStore.get);
+
+  useEffect(() => ctrl.startSession(), [ctrl]);
+
+  const initialPathRef = useRef(initialPath);
+  initialPathRef.current = initialPath;
+  const clearFilterRef = useRef(clearFilterOnInit);
+  clearFilterRef.current = clearFilterOnInit;
+
+  useEffect(
+    () =>
+      ctrl.syncConnection({
+        serverReady,
+        initialPath: initialPathRef.current,
+        clearFilterOnInit: clearFilterRef.current,
+      }),
+    [ctrl, serverReady],
+  );
 
   const watchedKey = state.columns.map((c) => c.path).join("\0");
   useEffect(() => {
     ctrl.syncWatchedDirs(watchedKey ? watchedKey.split("\0") : []);
   }, [ctrl, watchedKey]);
 
-  const {
-    serverId,
-    servers,
-    serversLoading,
-    configError,
-    columns,
-    focused,
-    selection,
-    inspectFolder,
-    filters,
-    prefs,
-    loading,
-    favorites,
-    favoritesLoading,
-    favoritesError,
-    clipbox,
-  } = state;
+  const hasColumns = state.columns.length > 0;
+  useEffect(() => {
+    onActivePathChange(state.activePath, hasColumns);
+  }, [hasColumns, onActivePathChange, state.activePath]);
+
+  const { columns, focused, selection, inspectFolder, filters, loading } = state;
   const selectedPaths = selection.selectedPaths;
 
   const visibleEntriesByCol = useMemo(
@@ -2097,7 +1831,10 @@ export function useColumns() {
     return entries.filter((e) => set.has(e.path));
   }, [activeContext.colIdx, columns, focused, selectedPaths, visibleEntriesByCol]);
 
-  const favoritePaths = useMemo(() => new Set(favorites.map((f) => f.path)), [favorites]);
+  const favoritePaths = useMemo(
+    () => new Set(favState.favorites.map((f) => f.path)),
+    [favState.favorites],
+  );
   const clipPathsKey = clipbox.map((c) => c.path).join("\0");
   const clipboxPaths = useMemo(
     () => new Set(clipPathsKey ? clipPathsKey.split("\0") : []),
@@ -2105,10 +1842,6 @@ export function useColumns() {
   );
 
   return {
-    serverId,
-    servers,
-    serversLoading,
-    configError,
     columns,
     visibleEntriesByCol,
     activeContext,
@@ -2116,21 +1849,16 @@ export function useColumns() {
     focused,
     selectedPaths,
     inspectFolder,
-    favorites,
-    favoritesLoading,
-    favoritesError,
+    favorites: favState.favorites,
+    favoritesLoading: favState.loading,
+    favoritesError: favState.error,
     favoritePaths,
     clipbox,
     clipboxPaths,
-    showHidden: prefs.showHidden,
-    sortBy: prefs.sortBy,
-    sortDir: prefs.sortDir,
     filters,
     filter: activeFilter,
     loading,
     wsConnected,
-    activities,
-    cancelActivity,
     ...ctrl.actions,
   };
 }

@@ -24,7 +24,8 @@ import {
   type SearchResponse,
 } from "../../shared/types";
 import { EntryIcon, EntryRowLabel } from "../fileIcon";
-import { fetchJson, postJson, type MutationResult } from "../hooks/useColumns";
+import { fetchJson, postJson } from "../hooks/useActivities";
+import type { MutationResult } from "../hooks/useColumns";
 
 export type DialogAction =
   | { kind: "mkdir"; dirPath: string }

@@ -8,6 +8,7 @@ import {
   normalizeClipboxPaths,
   reconcileClipboxMutation,
   removeClipboxPaths,
+  syncClipboxDirEntries,
 } from "../src/client/clipbox";
 import type { ClipboxEntry, FsEntry } from "../src/shared/types";
 
@@ -100,5 +101,24 @@ describe("clipbox helpers", () => {
     // Mixed sources allow move if at least one item comes from outside destDir
     const mixed = new Set(["/a/one.txt", "/b/two.txt"]);
     expect(canMoveClipboxTo(mixed, "/a")).toBe(true);
+  });
+
+  test("syncClipboxDirEntries refreshes metadata for items inside changedDir without changing unrelated items", () => {
+    const a = makeEntry("/dir/a.txt");
+    const b = makeEntry("/other/b.txt");
+    const initial = addClipboxEntries([], [a, b]);
+
+    // Unrelated directory is a reference no-op
+    expect(syncClipboxDirEntries(initial, "/unrelated", [])).toBe(initial);
+
+    // Same metadata is a reference no-op
+    expect(syncClipboxDirEntries(initial, "/dir", [{ ...a }])).toBe(initial);
+
+    // Updated mtime/size refreshes only matching entries and keeps missing stubs intact
+    const aUpdated = { ...a, size: 128, mtimeMs: 2000 };
+    const next = syncClipboxDirEntries(initial, "/dir", [aUpdated]);
+    expect(next).not.toBe(initial);
+    expect(next[0]?.entry).toBe(aUpdated);
+    expect(next[1]?.entry).toBe(b);
   });
 });

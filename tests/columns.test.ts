@@ -8,6 +8,8 @@ import {
   createInitialColumnsState,
   createStore,
   finishOpenDir,
+  readUrlLocation,
+  writeUrlLocation,
 } from "../src/client/hooks/useColumns";
 import type { DirListing, FsEntry } from "../src/shared/types";
 
@@ -60,13 +62,12 @@ describe("columns store & transitions", () => {
     const subCol = makeDir("/dir/sub", [makeEntry("/dir/sub/x.txt")]);
 
     const base = {
-      ...createInitialColumnsState([]),
+      ...createInitialColumnsState(false),
       columns: [rootCol, dirCol, subCol],
       focused: makeEntry("/dir/sub/x.txt"),
       activePath: "/dir/sub/x.txt",
       inspectFolder: makeEntry("/dir", { kind: "dir" }),
       filters: { "/dir": "s", "/dir/sub": "x" },
-      loading: false,
     };
 
     const nullRes = beginFocusEntry(base, null, 1, {
@@ -107,7 +108,7 @@ describe("columns store & transitions", () => {
     const fresh = makeEntry("/dir/a.txt", { size: 120, mtimeMs: 2000, mode: 0o644 });
     const dirEntry = makeEntry("/dir", { kind: "dir" });
     const state = {
-      ...createInitialColumnsState([]),
+      ...createInitialColumnsState(),
       columns: [makeDir("/", [dirEntry]), makeDir("/dir", [stale])],
       focused: stale,
       inspectFolder: stale,
@@ -133,7 +134,7 @@ describe("columns store & transitions", () => {
     const homeCol = makeDir("/home", [dotDir, keepA, hiddenB, notes]);
 
     const state = {
-      ...createInitialColumnsState([]),
+      ...createInitialColumnsState(),
       columns: [rootCol, homeCol],
       focused: null,
       activePath: "/home",
@@ -204,20 +205,18 @@ describe("columns store & transitions", () => {
     expect(truncated.urlPath).toBe(notes.path);
   });
 
-  test("applyWatchedDirUpdate updates focused, clipbox, and inspector, and handles vanished focused fallback", () => {
+  test("applyWatchedDirUpdate updates focused and inspector, and handles vanished focused fallback", () => {
     const dirEntry = makeEntry("/dir", { kind: "dir" });
     const a = makeEntry("/dir/a.txt", { size: 10 });
     const b = makeEntry("/dir/b.txt", { size: 20 });
     const sub = makeEntry("/dir/sub", { kind: "dir" });
     const base = {
-      ...createInitialColumnsState(["/dir/b.txt"]),
+      ...createInitialColumnsState(false),
       columns: [makeDir("/", [dirEntry]), makeDir("/dir", [sub, a, b])],
       focused: a,
       activePath: a.path,
       selection: resetSelection(a.path),
       inspectFolder: sub,
-      clipbox: [{ path: b.path, name: b.name, entry: b }],
-      loading: false,
     };
 
     const aUpdated = makeEntry("/dir/a.txt", { size: 15, mtimeMs: 2000 });
@@ -231,7 +230,6 @@ describe("columns store & transitions", () => {
     expect(res1?.refreshInspectPath).toBeUndefined();
     expect(res1?.state.focused).toBe(aUpdated);
     expect(res1?.state.inspectFolder).toBe(subUpdated);
-    expect(res1?.state.clipbox[0]?.entry).toBe(bUpdated);
 
     const selfInspectRes = applyWatchedDirUpdate(
       { ...base, inspectFolder: dirEntry },
@@ -245,5 +243,62 @@ describe("columns store & transitions", () => {
     expect(res2?.state.focused?.path).toBe(b.path);
     expect(res2?.state.selection.selectedPaths).toEqual([b.path]);
     expect(res2?.state.inspectFolder).toBeNull();
+  });
+
+  test("readUrlLocation and writeUrlLocation track serverId, path, and history ioPrev state", () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    let href = "http://127.0.0.1:10101/?path=%2Fsrc&root=%2Fignored";
+    const historyObj = {
+      state: null as unknown,
+      pushState(state: unknown, _title: string, nextUrl: string) {
+        historyObj.state = state;
+        href = new URL(nextUrl, href).toString();
+      },
+      replaceState(state: unknown, _title: string, nextUrl: string) {
+        historyObj.state = state;
+        href = new URL(nextUrl, href).toString();
+      },
+    };
+    const fakeWindow = {
+      get location() {
+        const u = new URL(href);
+        return { pathname: u.pathname, search: u.search };
+      },
+      history: historyObj,
+    };
+    (globalThis as { window: unknown }).window = fakeWindow;
+
+    try {
+      expect(readUrlLocation()).toEqual({ serverId: "local", path: "/src" });
+
+      writeUrlLocation("/srv/app", "nas", false);
+      expect(readUrlLocation()).toEqual({ serverId: "nas", path: "/srv/app" });
+      expect(new URL(href).searchParams.get("root")).toBeNull();
+      expect(historyObj.state).toEqual({
+        ioPath: "/srv/app",
+        ioServerId: "nas",
+        ioPrevPath: "/src",
+        ioPrevServerId: "local",
+      });
+
+      writeUrlLocation("/srv/next", "nas", true);
+      expect(readUrlLocation()).toEqual({ serverId: "nas", path: "/srv/next" });
+      expect(historyObj.state).toEqual({
+        ioPath: "/srv/next",
+        ioServerId: "nas",
+        ioPrevPath: "/src",
+        ioPrevServerId: "local",
+      });
+
+      writeUrlLocation("/home", "local", false);
+      expect(new URL(href).searchParams.has("server")).toBe(false);
+      expect(readUrlLocation()).toEqual({ serverId: "local", path: "/home" });
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window: unknown }).window = prevWindow;
+      }
+    }
   });
 });

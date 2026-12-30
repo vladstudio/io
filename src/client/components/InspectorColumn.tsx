@@ -43,7 +43,7 @@ import {
 } from "../../shared/types";
 import { renderCommandMenuItems, type Command } from "../commands";
 import { EntryIcon, getPreviewKind } from "../fileIcon";
-import { ApiError, fetchJson } from "../hooks/useColumns";
+import { ApiError, fetchJson } from "../hooks/useActivities";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

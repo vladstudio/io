@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import {
   ApiError,
   addActivity,
+  fetchJson,
   isCancellationError,
   markActivityCancelling,
+  postJson,
   removeActivity,
   updateActivity,
   type ActivityItem,
@@ -42,5 +44,31 @@ describe("activities helpers", () => {
     expect(isCancellationError(new ApiError(499, "Request aborted"))).toBe(true);
     expect(isCancellationError(new ApiError(400, "Invalid multipart form data"))).toBe(false);
     expect(isCancellationError(new Error("boom"))).toBe(false);
+  });
+
+  test("fetchJson and postJson parse JSON responses and throw ApiError with server message on error", async () => {
+    const srv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/ok") {
+          return Response.json({ method: req.method, body: await req.json() });
+        }
+        return Response.json({ error: "Custom failure" }, { status: 409 });
+      },
+    });
+    try {
+      const base = srv.url.toString().replace(/\/$/, "");
+      const ok = await postJson<{ method: string; body: { a: number } }>(`${base}/ok`, { a: 1 });
+      expect(ok).toEqual({ method: "POST", body: { a: 1 } });
+
+      await expect(fetchJson(`${base}/fail`)).rejects.toMatchObject({
+        status: 409,
+        message: "Custom failure",
+      });
+    } finally {
+      srv.stop(true);
+    }
   });
 });
