@@ -14,11 +14,11 @@ import {
   MenuRadioItem,
   MenuSeparator,
   Spinner,
-  Text,
   Tooltip,
 } from "vui";
 import type { SortBy, SortDir } from "../../shared/types";
 import { COMMAND_KBDS } from "../commands";
+import { Logo } from "../Logo";
 
 interface TopBarProps {
   serverSelector?: ReactNode;
@@ -64,9 +64,7 @@ export const TopBar = ({
   >
     <Group isMax min_w={0} align="center" gap="xs">
       <Button kind="ghost" size="xs" noShrink onClick={onNavigateRoot} ariaLabel="Go to /">
-        <Text isBold size="md" kind="accent">
-          io
-        </Text>
+        <Logo />
       </Button>
       {serverSelector}
       <Group align="center" gap="xs" noShrink>

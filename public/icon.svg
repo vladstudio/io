@@ -1,6 +1,7 @@
 <svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
   <rect width="512" height="512" fill="#fbf9f8" />
-  <circle cx="172.5" cy="184" r="23" fill="#df5116" />
-  <rect x="151.5" y="225" width="42" height="123" rx="21" fill="#df5116" />
-  <circle cx="296.5" cy="286" r="44" stroke="#df5116" stroke-width="40" />
+  <g transform="translate(-33 -16) scale(34)" stroke="#E55E1A" stroke-width="2">
+    <circle cx="10" cy="8" r="3" />
+    <path d="M4 5V11" stroke-linecap="round" />
+  </g>
 </svg>

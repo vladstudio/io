@@ -37,11 +37,15 @@ import {
 import { useTypeFilter } from "./typeFilter";
 
 function faviconHref(isDark: boolean): string {
-  const rect = isDark
-    ? "%3Crect width='32' height='32' rx='8' fill='%231b1d1e'/%3E"
-    : "%3Crect x='.5' y='.5' width='31' height='31' rx='7.5' fill='%23fbf9f8' stroke='%23dcc8ba'/%3E";
-  const fg = isDark ? "%23e67e22" : "%23df5116";
-  return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E${rect}%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='bold' font-size='15' fill='${fg}'%3Eio%3C/text%3E%3C/svg%3E`;
+  const bg = isDark
+    ? "<rect width='32' height='32' rx='8' fill='#1b1d1e'/>"
+    : "<rect x='.5' y='.5' width='31' height='31' rx='7.5' fill='#fbf9f8' stroke='#dcc8ba'/>";
+  const mark =
+    "<g transform='translate(3.25 4) scale(1.5)' fill='none' stroke='#E55E1A' stroke-width='2'>" +
+    "<circle cx='10' cy='8' r='3'/>" +
+    "<path d='M4 5V11' stroke-linecap='round'/></g>";
+  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>${bg}${mark}</svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
 function isInOverlay(e: KeyboardEvent): boolean {
