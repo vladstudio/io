@@ -184,7 +184,7 @@ function createServersController() {
     await connectRemoteServer(srv, hasColumns);
   };
 
-  const switchServer = async (nextServerId: string) => {
+  const switchServer = async (nextServerId: string, targetPath?: string) => {
     const cur = store.get();
     if (nextServerId === cur.serverId) {
       const active = cur.servers.find((s) => s.id === nextServerId);
@@ -193,7 +193,7 @@ function createServersController() {
       }
       return;
     }
-    await activateServer(nextServerId, defaultPathFor(nextServerId), {
+    await activateServer(nextServerId, targetPath ?? defaultPathFor(nextServerId), {
       replaceUrl: false,
       rememberCurrent: true,
     });

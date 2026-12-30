@@ -8,7 +8,7 @@ A keyboard-friendly, column-based file manager for the browser, built with Bun a
 - File operations: new folder, new file, upload, rename, move, copy, delete, compress (zip), extract, and download
 - Text preview and editor with external-change detection and conflict checks; streamed file downloads with HTTP Range
 - Live directory watching over WebSocket
-- Favorites, per-server clipbox, cancellable activity popover, and command palette
+- Favorites, global clipbox (with cross-server copy and move), cancellable activity popover, and command palette
 - Remote servers over SSH port forwarding, switchable from the UI
 - Responsive mobile UI with selection mode, inspector navigation, and installable PWA manifest
 

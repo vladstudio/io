@@ -14,7 +14,7 @@ import {
   useTheme,
 } from "vui";
 import { LOCAL_SERVER_ID, isServerDisconnected, type FsEntry } from "../shared/types";
-import { canCopyClipboxTo, canMoveClipboxTo } from "./clipbox";
+import { canCopyClipboxTo, canMoveClipboxTo, clipboxPathsForServer, useClipbox } from "./clipbox";
 import { useCommandRegistry, type CommandActions } from "./commands";
 import { ActionDialogs, type DialogAction } from "./components/ActionDialogs";
 import { ActivitiesPopover } from "./components/ActivitiesPopover";
@@ -102,6 +102,7 @@ const NAV_AND_ACTION_KEYS = [
 interface WorkspaceProps {
   serversState: ReturnType<typeof useServers>;
   activitiesState: ReturnType<typeof useActivities>;
+  clipboxState: ReturnType<typeof useClipbox>;
   prefs: ListQuery;
   onPrefsChange: (next: ListQuery) => void;
   isMobile: boolean;
@@ -110,6 +111,7 @@ interface WorkspaceProps {
 function Workspace({
   serversState,
   activitiesState,
+  clipboxState,
   prefs,
   onPrefsChange,
   isMobile,
@@ -136,6 +138,10 @@ function Workspace({
     reportWorkspacePath,
   } = serversState;
   const { activities, runActivity, cancelActivity } = activitiesState;
+  const { clipbox, refreshClipbox, toggleClipbox, removeFromClipbox, clearClipbox, applyClipbox } =
+    clipboxState;
+
+  const clipboxPaths = useMemo(() => clipboxPathsForServer(clipbox, serverId), [clipbox, serverId]);
 
   const serverReady = Boolean(
     activeServer && (activeServer.kind === "local" || activeServer.status === "connected"),
@@ -153,8 +159,6 @@ function Workspace({
     favoritesLoading,
     favoritesError,
     favoritePaths,
-    clipbox,
-    clipboxPaths,
     filters,
     filter,
     loading,
@@ -163,11 +167,6 @@ function Workspace({
     openFolderInfo,
     refreshFavorites,
     toggleFavorites,
-    refreshClipbox,
-    toggleClipbox,
-    removeFromClipbox,
-    clearClipbox,
-    applyClipbox,
     setShowHidden,
     setSortBy,
     setSortDir,
@@ -200,6 +199,7 @@ function Workspace({
     onPrefsChange,
     onRefreshServers: refreshServers,
     onActivePathChange: reportWorkspacePath,
+    clipbox: clipboxState,
     runActivity,
   });
 
@@ -367,8 +367,8 @@ function Workspace({
       },
       inspectFolder: (dirPath) => void openFolderInfo(dirPath),
       toggleFavorites: (paths, add) => void toggleFavorites(paths, add),
-      toggleClipbox,
-      applyClipbox: (mode, destDir) => void applyClipbox(mode, destDir),
+      toggleClipbox: (entries, add) => toggleClipbox(serverId, entries, add),
+      applyClipbox: (mode, destDir) => void applyClipbox(mode, serverId, destDir, applyMutation),
       openSearch: (dirPath) => {
         pendingFocusPathRef.current = null;
         setDialogAction({ kind: "search", dirPath });
@@ -397,6 +397,7 @@ function Workspace({
     }),
     [
       applyClipbox,
+      applyMutation,
       clearClipbox,
       clearFilter,
       closeInspector,
@@ -413,6 +414,7 @@ function Workspace({
       refreshFavorites,
       resetSelectionToFocused,
       selectEntry,
+      serverId,
       setSelection,
       setShowHidden,
       setSortBy,
@@ -438,8 +440,7 @@ function Workspace({
       batchSelectedEntries: isMobile ? mobileView.batchSelectedEntries : batchSelectedEntries,
       favorites,
       favoritePaths,
-      clipboxPaths,
-      clipboxCount: clipbox.length,
+      clipbox,
       activitiesCount: activities.length,
       showHidden: prefs.showHidden,
       sortDir: prefs.sortDir,
@@ -575,10 +576,10 @@ function Workspace({
   const clipboxDestCol = isMobile ? mobileView.leafColumn : activeColumn;
   const clipboxDestDir = clipboxDestCol && !clipboxDestCol.error ? clipboxDestCol.path : undefined;
   const canCopyClipboxHere = Boolean(
-    clipboxDestDir && canCopyClipboxTo(clipboxPaths, clipboxDestDir),
+    clipboxDestDir && canCopyClipboxTo(clipbox, serverId, clipboxDestDir),
   );
   const canMoveClipboxHere = Boolean(
-    clipboxDestDir && canMoveClipboxTo(clipboxPaths, clipboxDestDir),
+    clipboxDestDir && canMoveClipboxTo(clipbox, serverId, clipboxDestDir),
   );
 
   const inspectorNode = inspectorEntry ? (
@@ -643,12 +644,20 @@ function Workspace({
               open={clipboxOpen}
               onOpenChange={setClipboxOpen}
               clipbox={clipbox}
+              currentServerId={serverId}
+              servers={servers}
+              serversLoading={serversLoading}
               destDir={clipboxDestDir}
               canCopyHere={canCopyClipboxHere}
               canMoveHere={canMoveClipboxHere}
-              onApplyClipbox={(mode, destDir) => void applyClipbox(mode, destDir)}
+              onApplyClipbox={(mode, destDir) =>
+                void applyClipbox(mode, serverId, destDir, applyMutation)
+              }
               onRefresh={() => void refreshClipbox()}
               onNavigate={navigateToPath}
+              onNavigateServer={(targetServerId, targetPath) =>
+                void switchServer(targetServerId, targetPath)
+              }
               onRemove={removeFromClipbox}
               onClear={clearClipbox}
             />
@@ -837,12 +846,18 @@ export function App() {
 
   const activitiesState = useActivities();
   const serversState = useServers();
+  const clipboxState = useClipbox({
+    servers: serversState.servers,
+    onRefreshServers: serversState.refreshServers,
+    runActivity: activitiesState.runActivity,
+  });
 
   return (
     <Workspace
       key={serversState.serverId}
       serversState={serversState}
       activitiesState={activitiesState}
+      clipboxState={clipboxState}
       prefs={prefs}
       onPrefsChange={setPrefs}
       isMobile={isMobile}

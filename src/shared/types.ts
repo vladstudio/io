@@ -112,7 +112,30 @@ export interface PathEntry {
 }
 
 export type FavoriteEntry = PathEntry;
-export type ClipboxEntry = PathEntry;
+
+export interface ClipboxItemRef {
+  serverId: string;
+  path: string;
+}
+
+export interface ClipboxEntry extends PathEntry {
+  serverId: string;
+  missing?: boolean;
+}
+
+export type TransferSource = ClipboxItemRef;
+
+export interface TransferRequest {
+  mode: "copy" | "move";
+  destServerId: string;
+  destDir: string;
+  sources: TransferSource[];
+}
+
+export interface TransferResponse {
+  entries: FsEntry[];
+  movedSources?: TransferSource[];
+}
 
 export interface FavoritesResponse {
   favorites: FavoriteEntry[];

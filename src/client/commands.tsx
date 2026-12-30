@@ -53,6 +53,7 @@ import {
   isFileEntry,
   isServerDisconnected,
   parentDir,
+  type ClipboxItemRef,
   type DirListing,
   type FavoriteEntry,
   type FsEntry,
@@ -60,7 +61,7 @@ import {
   type SortBy,
   type SortDir,
 } from "../shared/types";
-import { canCopyClipboxTo, canMoveClipboxTo } from "./clipbox";
+import { canCopyClipboxTo, canMoveClipboxTo, clipboxPathsForServer } from "./clipbox";
 import type { DialogAction } from "./components/ActionDialogs";
 import { EntryIcon } from "./fileIcon";
 import { triggerDownload } from "./hooks/useActivities";
@@ -138,8 +139,7 @@ export interface CommandState {
   batchSelectedEntries: readonly FsEntry[];
   favorites?: readonly FavoriteEntry[];
   favoritePaths: ReadonlySet<string>;
-  clipboxPaths: ReadonlySet<string>;
-  clipboxCount: number;
+  clipbox: readonly ClipboxItemRef[];
   activitiesCount?: number;
   showHidden: boolean;
   sortDir: SortDir;
@@ -161,11 +161,12 @@ function clipboxDestinationCommands(
   destDir: string,
   hint: string,
   scope: CommandScope,
-  clipboxPaths: ReadonlySet<string>,
+  serverId: string,
+  clipbox: readonly ClipboxItemRef[],
   applyClipbox: CommandActions["applyClipbox"],
 ): Command[] {
   const out: Command[] = [];
-  if (canCopyClipboxTo(clipboxPaths, destDir)) {
+  if (canCopyClipboxTo(clipbox, serverId, destDir)) {
     out.push({
       id: `${scope}.copy-clipbox-here`,
       scope,
@@ -177,7 +178,7 @@ function clipboxDestinationCommands(
       run: () => applyClipbox("copy", destDir),
     });
   }
-  if (canMoveClipboxTo(clipboxPaths, destDir)) {
+  if (canMoveClipboxTo(clipbox, serverId, destDir)) {
     out.push({
       id: `${scope}.move-clipbox-here`,
       scope,
@@ -195,13 +196,14 @@ function clipboxDestinationCommands(
 export function createFolderCommands(
   column: DirListing,
   opts: {
+    serverId?: string;
     favoritePaths: ReadonlySet<string>;
-    clipboxPaths: ReadonlySet<string>;
+    clipbox: readonly ClipboxItemRef[];
     inspectingPath?: string | null;
   },
   actions: CommandActions,
 ): Command[] {
-  const { favoritePaths, clipboxPaths, inspectingPath } = opts;
+  const { serverId = LOCAL_SERVER_ID, favoritePaths, clipbox, inspectingPath } = opts;
   const copy = actions.copy ?? copyToClipboard;
   const colFavorited = favoritePaths.has(column.path);
   const colHint = column.name;
@@ -299,7 +301,8 @@ export function createFolderCommands(
         column.path,
         colHint,
         "global",
-        clipboxPaths,
+        serverId,
+        clipbox,
         actions.applyClipbox,
       ),
     );
@@ -326,8 +329,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
     servers = [],
     activeColumn: column,
     favoritePaths,
-    clipboxPaths,
-    clipboxCount,
+    clipbox,
     activitiesCount = 0,
     showHidden,
     sortDir,
@@ -339,7 +341,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
   const commands: Command[] = column
     ? createFolderCommands(
         column,
-        { favoritePaths, clipboxPaths, inspectingPath: inspectFolder?.path },
+        { serverId, favoritePaths, clipbox, inspectingPath: inspectFolder?.path },
         actions,
       )
     : [];
@@ -468,7 +470,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
     });
   }
 
-  if (clipboxCount > 0) {
+  if (clipbox.length > 0) {
     commands.push(
       {
         id: "global.open-clipbox",
@@ -476,7 +478,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
         section: "nav",
         label: "Open Clipbox",
         icon: <IconBox size="xs" />,
-        hint: String(clipboxCount),
+        hint: String(clipbox.length),
         keywords: ["clipboard", "staged"],
         run: actions.openClipbox,
       },
@@ -541,7 +543,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
 type EntryCommandOptions = {
   serverId?: string;
   favoritePaths: ReadonlySet<string>;
-  clipboxPaths: ReadonlySet<string>;
+  clipbox: readonly ClipboxItemRef[];
   focusedPath?: string | null;
   nextColumnPath?: string;
   includeRedundantOpen?: boolean;
@@ -559,11 +561,12 @@ function createEntryCommands(
   const {
     serverId = LOCAL_SERVER_ID,
     favoritePaths,
-    clipboxPaths,
+    clipbox,
     focusedPath,
     nextColumnPath,
     includeRedundantOpen = false,
   } = opts;
+  const clipboxPaths = clipboxPathsForServer(clipbox, serverId);
   const copy = actions.copy ?? copyToClipboard;
   const download = actions.download ?? triggerDownload;
   const targetEntries = [...entries];
@@ -723,7 +726,14 @@ function createEntryCommands(
 
   if (!isBatch && entry && isDir && !entry.broken) {
     commands.push(
-      ...clipboxDestinationCommands(entry.path, hint, scope, clipboxPaths, actions.applyClipbox),
+      ...clipboxDestinationCommands(
+        entry.path,
+        hint,
+        scope,
+        serverId,
+        clipbox,
+        actions.applyClipbox,
+      ),
     );
   }
 
@@ -765,7 +775,7 @@ export function createInspectorCommands(
   opts: {
     serverId?: string;
     favoritePaths: ReadonlySet<string>;
-    clipboxPaths: ReadonlySet<string>;
+    clipbox: readonly ClipboxItemRef[];
   },
   actions: CommandActions,
 ): Command[] {
@@ -833,7 +843,7 @@ export function buildCommands(state: CommandState, actions: CommandActions) {
   const entryOpts = {
     serverId: state.serverId,
     favoritePaths: state.favoritePaths,
-    clipboxPaths: state.clipboxPaths,
+    clipbox: state.clipbox,
     focusedPath: state.focused?.path ?? null,
     nextColumnPath: state.nextColumnPath,
     includeRedundantOpen: false,
@@ -914,10 +924,14 @@ export function useCommandRegistry(
     (column: DirListing) =>
       createFolderCommands(
         column,
-        { favoritePaths: state.favoritePaths, clipboxPaths: state.clipboxPaths },
+        {
+          serverId: state.serverId,
+          favoritePaths: state.favoritePaths,
+          clipbox: state.clipbox,
+        },
         actions,
       ),
-    [actions, state.clipboxPaths, state.favoritePaths],
+    [actions, state.clipbox, state.favoritePaths, state.serverId],
   );
 
   const selectedFor = useCallback(
@@ -928,12 +942,12 @@ export function useCommandRegistry(
         {
           serverId: state.serverId,
           favoritePaths: state.favoritePaths,
-          clipboxPaths: state.clipboxPaths,
+          clipbox: state.clipbox,
           includeRedundantOpen: true,
         },
         actions,
       ),
-    [actions, state.clipboxPaths, state.favoritePaths, state.serverId],
+    [actions, state.clipbox, state.favoritePaths, state.serverId],
   );
 
   const inspectorFor = useCallback(
@@ -944,11 +958,11 @@ export function useCommandRegistry(
         {
           serverId: state.serverId,
           favoritePaths: state.favoritePaths,
-          clipboxPaths: state.clipboxPaths,
+          clipbox: state.clipbox,
         },
         actions,
       ),
-    [actions, state.clipboxPaths, state.favoritePaths, state.serverId],
+    [actions, state.clipbox, state.favoritePaths, state.serverId],
   );
 
   const {
@@ -960,8 +974,7 @@ export function useCommandRegistry(
     batchSelectedEntries,
     favorites,
     favoritePaths,
-    clipboxPaths,
-    clipboxCount,
+    clipbox,
     activitiesCount,
     showHidden,
     sortDir,
@@ -983,8 +996,7 @@ export function useCommandRegistry(
         batchSelectedEntries,
         favorites,
         favoritePaths,
-        clipboxPaths,
-        clipboxCount,
+        clipbox,
         activitiesCount,
         showHidden,
         sortDir,
@@ -1001,8 +1013,7 @@ export function useCommandRegistry(
     activeColumn,
     activitiesCount,
     batchSelectedEntries,
-    clipboxCount,
-    clipboxPaths,
+    clipbox,
     favorites,
     favoritePaths,
     filter,

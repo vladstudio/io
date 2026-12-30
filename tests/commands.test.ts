@@ -72,8 +72,7 @@ function makeState(overrides: Partial<CommandState> = {}): CommandState {
     activeColIdx: -1,
     batchSelectedEntries: [],
     favoritePaths: new Set(),
-    clipboxPaths: new Set(),
-    clipboxCount: 0,
+    clipbox: [],
     showHidden: true,
     sortDir: "asc",
     filter: "",
@@ -97,8 +96,7 @@ describe("command registry", () => {
         activeColIdx: 1,
         batchSelectedEntries: [file],
         favoritePaths: new Set(["/src/app.ts"]),
-        clipboxPaths: new Set(["/other/data.txt"]),
-        clipboxCount: 1,
+        clipbox: [{ serverId: "local", path: "/other/data.txt" }],
         focused: file,
         selectedPaths: [file.path],
       }),
@@ -148,7 +146,7 @@ describe("command registry", () => {
     const batchCmds = createSelectedCommands(
       [a, b],
       0,
-      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      { favoritePaths: new Set(), clipbox: [] },
       actions,
     );
     batchCmds.find((c) => c.id === "selected.download")?.run();
@@ -156,7 +154,7 @@ describe("command registry", () => {
     const dirCmds = createSelectedCommands(
       [sub],
       0,
-      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      { favoritePaths: new Set(), clipbox: [] },
       actions,
     );
     dirCmds.find((c) => c.id === "selected.download")?.run();
@@ -194,7 +192,7 @@ describe("command registry", () => {
     const singleZip = createSelectedCommands(
       [z1],
       0,
-      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      { favoritePaths: new Set(), clipbox: [] },
       actions,
     );
     expect(singleZip.find((c) => c.id === "selected.compress")?.label).toBe("Compress to zip");
@@ -205,7 +203,7 @@ describe("command registry", () => {
     const multiZip = createSelectedCommands(
       [z1, z2, zipLink],
       0,
-      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      { favoritePaths: new Set(), clipbox: [] },
       actions,
     );
     expect(multiZip.some((c) => c.id === "selected.unzip")).toBe(true);
@@ -214,7 +212,7 @@ describe("command registry", () => {
     const mixed = createSelectedCommands(
       [z1, txt],
       0,
-      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      { favoritePaths: new Set(), clipbox: [] },
       actions,
     );
     expect(mixed.some((c) => c.id === "selected.compress")).toBe(true);
@@ -223,7 +221,7 @@ describe("command registry", () => {
     const dirNamedZip = createSelectedCommands(
       [zipDir],
       0,
-      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      { favoritePaths: new Set(), clipbox: [] },
       actions,
     );
     expect(dirNamedZip.some((c) => c.id === "selected.compress")).toBe(true);
@@ -232,7 +230,7 @@ describe("command registry", () => {
     const broken = createSelectedCommands(
       [brokenZip],
       0,
-      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      { favoritePaths: new Set(), clipbox: [] },
       actions,
     );
     expect(broken.some((c) => c.id === "selected.compress")).toBe(false);
@@ -252,7 +250,7 @@ describe("command registry", () => {
     const broken = makeEntry("/dir/link", { kind: "symlink", broken: true });
 
     expect(
-      createSelectedCommands([], 0, { favoritePaths: new Set(), clipboxPaths: new Set() }, actions),
+      createSelectedCommands([], 0, { favoritePaths: new Set(), clipbox: [] }, actions),
     ).toEqual([]);
 
     const batchCmds = createSelectedCommands(
@@ -260,7 +258,7 @@ describe("command registry", () => {
       0,
       {
         favoritePaths: new Set([a.path, b.path]),
-        clipboxPaths: new Set([a.path]),
+        clipbox: [{ serverId: "local", path: a.path }],
       },
       actions,
     );
@@ -283,7 +281,7 @@ describe("command registry", () => {
     const brokenCmds = createSelectedCommands(
       [broken],
       0,
-      { favoritePaths: new Set(), clipboxPaths: new Set() },
+      { favoritePaths: new Set(), clipbox: [] },
       actions,
     );
     expect(brokenCmds.some((c) => c.id === "selected.download")).toBe(false);
@@ -298,8 +296,7 @@ describe("command registry", () => {
     const rootGlobal = createGlobalCommands(
       makeState({
         activeColumn: root,
-        clipboxPaths: new Set(["/a/file.txt"]),
-        clipboxCount: 1,
+        clipbox: [{ serverId: "local", path: "/a/file.txt" }],
         showHidden: false,
         sortDir: "desc",
         filter: "foo",
@@ -322,12 +319,28 @@ describe("command registry", () => {
     const errCol = makeDir("/locked", [], "Permission denied");
     const errGlobal = createFolderCommands(
       errCol,
-      { favoritePaths: new Set(), clipboxPaths: new Set(["/a/file.txt"]) },
+      { favoritePaths: new Set(), clipbox: [{ serverId: "local", path: "/a/file.txt" }] },
       actions,
     );
     expect(errGlobal.some((c) => c.id === "global.toggle-favorite-folder")).toBe(false);
     expect(errGlobal.some((c) => c.id === "global.copy-clipbox-here")).toBe(false);
     expect(errGlobal.some((c) => c.id === "global.refresh")).toBe(false);
+
+    // Cross-server clipbox items allow pasting into identical path on another server and don't show Remove on current server
+    const dirOnNas = makeEntry("/a/folder", { kind: "dir" });
+    const crossCmds = createSelectedCommands(
+      [dirOnNas],
+      0,
+      {
+        serverId: "nas",
+        favoritePaths: new Set(),
+        clipbox: [{ serverId: "local", path: "/a/folder" }],
+      },
+      actions,
+    );
+    expect(crossCmds.find((c) => c.id === "selected.toggle-clipbox")?.label).toBe("Add to Clipbox");
+    expect(crossCmds.some((c) => c.id === "selected.copy-clipbox-here")).toBe(true);
+    expect(crossCmds.some((c) => c.id === "selected.move-clipbox-here")).toBe(true);
 
     const file = makeEntry("/src/a.ts");
     const paletteCmds = buildCommands(
@@ -347,7 +360,7 @@ describe("command registry", () => {
       1,
       {
         favoritePaths: new Set(),
-        clipboxPaths: new Set(),
+        clipbox: [],
         includeRedundantOpen: true,
       },
       actions,
@@ -486,7 +499,7 @@ describe("command registry", () => {
     const rootCol = makeDir("/", [makeEntry("/boot", { kind: "dir" })]);
     const bootCol = makeDir("/boot", [efi, grub, file]);
     const efiCol = makeDir("/boot/efi");
-    const opts = { favoritePaths: new Set<string>(), clipboxPaths: new Set<string>() };
+    const opts = { favoritePaths: new Set<string>(), clipbox: [] };
 
     // File: excludes Preview (selected.open), keeps Download/Copy Path/Delete/etc.
     const fileCmds = createInspectorCommands(file, [rootCol, bootCol], opts, actions);
@@ -610,7 +623,7 @@ describe("command registry", () => {
     const inspectorCmds = createInspectorCommands(
       file,
       [srvCol],
-      { serverId: "prod", favoritePaths: new Set(), clipboxPaths: new Set() },
+      { serverId: "prod", favoritePaths: new Set(), clipbox: [] },
       wiredActions,
     );
     void inspectorCmds.find((c) => c.id === "selected.download")?.run();

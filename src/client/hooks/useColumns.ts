@@ -16,7 +16,6 @@ import {
   isDirEntry,
   isPathWithinRoot,
   parentDir,
-  type ClipboxEntry,
   type ColumnsResponse,
   type DirListing,
   type FavoriteEntry,
@@ -28,19 +27,7 @@ import {
   type SortBy,
   type SortDir,
 } from "../../shared/types";
-import {
-  addClipboxEntries,
-  areClipboxEntriesEqual,
-  canCopyClipboxTo,
-  canMoveClipboxTo,
-  clipboxStorageKey,
-  entryNameFromPath,
-  loadStoredClipboxPaths,
-  reconcileClipboxMutation,
-  removeClipboxPaths,
-  saveStoredClipboxPaths,
-  syncClipboxDirEntries,
-} from "../clipbox";
+import { entryNameFromPath, type ClipboxSyncHandle } from "../clipbox";
 import {
   getColumnFilter,
   getColumnVisibleEntries,
@@ -182,14 +169,6 @@ interface FavoritesState {
   favorites: FavoriteEntry[];
   loading: boolean;
   error: string | null;
-}
-
-function buildClipboxStubs(paths: readonly string[]): ClipboxEntry[] {
-  return paths.map((path) => ({
-    path,
-    name: entryNameFromPath(path),
-    entry: null,
-  }));
 }
 
 export function createInitialColumnsState(loading = false): ColumnsState {
@@ -542,6 +521,7 @@ function createAbortSlot(parentSignal: () => AbortSignal) {
 interface WorkspaceHost {
   onPrefsChange: (next: ListQuery) => void;
   onRefreshServers: () => Promise<ServersResponse | null>;
+  clipbox?: ClipboxSyncHandle;
   runActivity: ReturnType<typeof useActivities>["runActivity"];
   setWsConnected: Dispatch<SetStateAction<boolean>>;
 }
@@ -557,9 +537,6 @@ function createWorkspaceController(
     loading: false,
     error: null,
   });
-  const clipboxStore = createStore<ClipboxEntry[]>(
-    buildClipboxStubs(loadStoredClipboxPaths(serverId)),
-  );
 
   let prefs = initialPrefs;
   let sessionAc = new AbortController();
@@ -567,7 +544,6 @@ function createWorkspaceController(
   const navSlot = createAbortSlot(getSessionSignal);
   const infoSlot = createAbortSlot(getSessionSignal);
   const favSlot = createAbortSlot(getSessionSignal);
-  const clipSlot = createAbortSlot(getSessionSignal);
   let favOpSeq = 0;
   let favAppliedSeq = 0;
   const watchAcs = new Map<string, AbortController>();
@@ -600,23 +576,6 @@ function createWorkspaceController(
 
   const updateEntry = (updated: FsEntry) => {
     store.set((s) => applyEntryUpdated(s, updated));
-  };
-
-  const commitClipbox = (
-    nextOrUpdater: ClipboxEntry[] | ((prev: ClipboxEntry[]) => ClipboxEntry[]),
-    persist = true,
-  ) => {
-    const prev = clipboxStore.get();
-    const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
-    if (next === prev || areClipboxEntriesEqual(prev, next)) return;
-    clipboxStore.set(next);
-    if (persist) {
-      const prevPaths = prev.map((c) => c.path);
-      const nextPaths = next.map((c) => c.path);
-      if (prevPaths.length !== nextPaths.length || prevPaths.some((p, i) => p !== nextPaths[i])) {
-        saveStoredClipboxPaths(nextPaths, serverId);
-      }
-    }
   };
 
   const refreshFavorites = async () => {
@@ -676,57 +635,6 @@ function createWorkspaceController(
             : "Failed to remove favorite",
       );
     }
-  };
-
-  const refreshClipbox = async () => {
-    const paths = clipboxStore.get().map((c) => c.path);
-    if (paths.length === 0) return;
-
-    const req = clipSlot.start();
-    try {
-      const resolved = await Promise.all(
-        paths.map(async (p): Promise<ClipboxEntry> => {
-          try {
-            const entry = await statPath(p, serverId, req.signal);
-            return { path: entry.path, name: entry.name, entry };
-          } catch (err) {
-            if (isAbortError(err)) throw err;
-            return { path: p, name: entryNameFromPath(p), entry: null };
-          }
-        }),
-      );
-      if (!req.signal.aborted) commitClipbox(resolved, true);
-    } catch {
-      // Ignore abort / background refresh errors
-    } finally {
-      req.done();
-    }
-  };
-
-  const toggleClipbox = (entries: FsEntry[], add: boolean) => {
-    const valid = entries.filter((e) => e.path !== "/");
-    if (valid.length === 0) return;
-    clipSlot.abort();
-    commitClipbox((prev) =>
-      add
-        ? addClipboxEntries(prev, valid)
-        : removeClipboxPaths(
-            prev,
-            valid.map((e) => e.path),
-          ),
-    );
-    const label = valid.length === 1 ? "" : `${valid.length} `;
-    toast(add ? `Added ${label}to clipbox` : `Removed ${label}from clipbox`);
-  };
-
-  const removeFromClipbox = (targetPath: string) => {
-    clipSlot.abort();
-    commitClipbox((prev) => removeClipboxPaths(prev, [targetPath]));
-  };
-
-  const clearClipbox = () => {
-    clipSlot.abort();
-    commitClipbox([]);
   };
 
   const openDirColumn = async (
@@ -1215,7 +1123,7 @@ function createWorkspaceController(
         }
       }
 
-      commitClipbox((prev) => syncClipboxDirEntries(prev, changedDir, updated.entries));
+      hostRef.current.clipbox?.syncServerDir(serverId, changedDir, updated.entries);
 
       const current = store.get();
       const outcome = applyWatchedDirUpdate(current, changedDir, updated);
@@ -1261,9 +1169,8 @@ function createWorkspaceController(
 
   const applyMutation = async ({ dirs, selectPath, removedPaths }: MutationResult) => {
     if (sessionAc.signal.aborted) return;
-    if (removedPaths?.length && clipboxStore.get().length > 0) {
-      clipSlot.abort();
-      commitClipbox((prev) => reconcileClipboxMutation(prev, { selectPath, removedPaths }));
+    if (removedPaths?.length) {
+      hostRef.current.clipbox?.reconcileServerMutation(serverId, { selectPath, removedPaths });
     }
     if (selectPath) {
       await loadChain(selectPath, { replaceUrl: true, revealSelected: true });
@@ -1409,86 +1316,6 @@ function createWorkspaceController(
       }),
     });
 
-  const applyClipbox = async (mode: "copy" | "move", destDir: string) => {
-    const paths = clipboxStore.get().map((c) => c.path);
-    if (paths.length === 0) return;
-    if (mode === "move" ? !canMoveClipboxTo(paths, destDir) : !canCopyClipboxTo(paths, destDir)) {
-      return;
-    }
-
-    const activeVerb = mode === "move" ? "Moving" : "Copying";
-    const res = await hostRef.current.runActivity({
-      summary: `${activeVerb} ${itemCountLabel(paths.length, entryNameFromPath(paths[0]!), "items")}`,
-      errorLabel: `${mode === "move" ? "Move" : "Copy"} failed`,
-      run: ({ signal }) =>
-        postJson<{ entries: FsEntry[] }>(
-          apiUrl(mode === "move" ? "/api/move" : "/api/copy", serverId),
-          { paths, destDir },
-          signal,
-        ),
-    });
-
-    const commitMove = (moved: string[]) => {
-      if (moved.length === 0) return undefined;
-      if (!sessionAc.signal.aborted) {
-        clipSlot.abort();
-        commitClipbox((prev) => removeClipboxPaths(prev, moved));
-      } else {
-        const removeSet = new Set(moved);
-        saveStoredClipboxPaths(
-          loadStoredClipboxPaths(serverId).filter((p) => !removeSet.has(p)),
-          serverId,
-        );
-      }
-      return moved.filter((p) => parentDir(p) !== destDir);
-    };
-
-    if (res.ok) {
-      const doneVerb = mode === "move" ? "Moved" : "Copied";
-      toast(
-        paths.length === 1
-          ? `${doneVerb} to ${destDir}`
-          : `${doneVerb} ${paths.length} items to ${destDir}`,
-      );
-      const removedPaths = mode === "move" ? commitMove(paths) : undefined;
-      if (!sessionAc.signal.aborted) {
-        await applyMutation({
-          dirs: mode === "move" ? [...paths.map(parentDir), destDir] : [destDir],
-          removedPaths,
-        });
-      }
-      return;
-    }
-
-    const isPreflight =
-      !res.cancelled &&
-      res.error instanceof ApiError &&
-      (res.error.status === 400 || res.error.status === 409);
-    let movedPaths: string[] | undefined;
-    if (mode === "move" && !isPreflight) {
-      const missing = (
-        await Promise.all(
-          paths.map(async (p) => {
-            try {
-              await statPath(p, serverId);
-              return null;
-            } catch (err) {
-              return err instanceof ApiError && err.status === 404 ? p : null;
-            }
-          }),
-        )
-      ).filter((p): p is string => p !== null);
-      movedPaths = commitMove(missing);
-    }
-
-    if (!isPreflight && !sessionAc.signal.aborted) {
-      await applyMutation({
-        dirs: mode === "move" ? [...paths.map(parentDir), destDir] : [destDir],
-        removedPaths: movedPaths,
-      });
-    }
-  };
-
   const downloadArchive = async (paths: string[]) => {
     const uniquePaths = [...new Set(paths)].filter((p) => p && p !== "/");
     if (uniquePaths.length === 0) return;
@@ -1553,7 +1380,7 @@ function createWorkspaceController(
           const active = store.get().activePath;
           if (active) void loadChain(active, { replaceUrl: true });
           void refreshFavorites();
-          void refreshClipbox();
+          void hostRef.current.clipbox?.refreshClipbox([serverId]);
         }
         hasConnectedOnce = true;
       };
@@ -1623,7 +1450,6 @@ function createWorkspaceController(
       abortNavigation();
       abortWatches();
       favSlot.abort();
-      clipSlot.abort();
       store.set((s) => (s.loading ? { ...s, loading: false } : s));
       return () => {};
     }
@@ -1635,14 +1461,12 @@ function createWorkspaceController(
       clearFilter: active ? false : clearFilterOnInit,
     });
     void refreshFavorites();
-    void refreshClipbox();
 
     return () => {
       stopWs();
       abortNavigation();
       abortWatches();
       favSlot.abort();
-      clipSlot.abort();
     };
   };
 
@@ -1653,29 +1477,13 @@ function createWorkspaceController(
       if (loc.serverId !== serverId) return;
       void loadChain(loc.path, { replaceUrl: true, clearFilter: true });
     };
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== null && ev.key !== clipboxStorageKey(serverId)) return;
-      const paths = loadStoredClipboxPaths(serverId);
-      const prev = clipboxStore.get();
-      if (paths.length === prev.length && paths.every((p, i) => p === prev[i]!.path)) return;
-      clipSlot.abort();
-      const byPath = new Map(prev.map((c) => [c.path, c]));
-      const next = paths.map(
-        (p) => byPath.get(p) ?? { path: p, name: entryNameFromPath(p), entry: null },
-      );
-      commitClipbox(next, false);
-      if (next.some((c) => c.entry === null)) void refreshClipbox();
-    };
     window.addEventListener("popstate", onPopState);
-    window.addEventListener("storage", onStorage);
     return () => {
       window.removeEventListener("popstate", onPopState);
-      window.removeEventListener("storage", onStorage);
       sessionAc.abort();
       abortNavigation();
       abortWatches();
       favSlot.abort();
-      clipSlot.abort();
       stopWs();
     };
   };
@@ -1688,7 +1496,6 @@ function createWorkspaceController(
   return {
     store,
     favoritesStore,
-    clipboxStore,
     setPrefs,
     startSession,
     syncConnection,
@@ -1698,11 +1505,6 @@ function createWorkspaceController(
       openFolderInfo,
       refreshFavorites,
       toggleFavorites,
-      refreshClipbox,
-      toggleClipbox,
-      removeFromClipbox,
-      clearClipbox,
-      applyClipbox,
       setShowHidden,
       setSortBy,
       setSortDir,
@@ -1739,6 +1541,7 @@ export function useColumns({
   onPrefsChange,
   onRefreshServers,
   onActivePathChange,
+  clipbox,
   runActivity,
 }: {
   serverId: string;
@@ -1749,10 +1552,17 @@ export function useColumns({
   onPrefsChange: (next: ListQuery) => void;
   onRefreshServers: () => Promise<ServersResponse | null>;
   onActivePathChange: (activePath: string, hasColumns: boolean) => void;
+  clipbox?: ClipboxSyncHandle;
   runActivity: ReturnType<typeof useActivities>["runActivity"];
 }) {
   const [wsConnected, setWsConnected] = useState(true);
-  const host: WorkspaceHost = { onPrefsChange, onRefreshServers, runActivity, setWsConnected };
+  const host: WorkspaceHost = {
+    onPrefsChange,
+    onRefreshServers,
+    clipbox,
+    runActivity,
+    setWsConnected,
+  };
   const hostRef = useRef(host);
   hostRef.current = host;
 
@@ -1761,7 +1571,6 @@ export function useColumns({
 
   const state = useSyncExternalStore(ctrl.store.subscribe, ctrl.store.get);
   const favState = useSyncExternalStore(ctrl.favoritesStore.subscribe, ctrl.favoritesStore.get);
-  const clipbox = useSyncExternalStore(ctrl.clipboxStore.subscribe, ctrl.clipboxStore.get);
 
   useEffect(() => ctrl.startSession(), [ctrl]);
 
@@ -1835,11 +1644,6 @@ export function useColumns({
     () => new Set(favState.favorites.map((f) => f.path)),
     [favState.favorites],
   );
-  const clipPathsKey = clipbox.map((c) => c.path).join("\0");
-  const clipboxPaths = useMemo(
-    () => new Set(clipPathsKey ? clipPathsKey.split("\0") : []),
-    [clipPathsKey],
-  );
 
   return {
     columns,
@@ -1853,8 +1657,6 @@ export function useColumns({
     favoritesLoading: favState.loading,
     favoritesError: favState.error,
     favoritePaths,
-    clipbox,
-    clipboxPaths,
     filters,
     filter: activeFilter,
     loading,

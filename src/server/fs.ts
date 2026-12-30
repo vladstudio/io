@@ -53,11 +53,11 @@ export class PathError extends Error {
   }
 }
 
-function throwIfAborted(signal?: AbortSignal): void {
+export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new PathError(499, "Request aborted");
 }
 
-async function forEachBatch<T>(
+export async function forEachBatch<T>(
   items: readonly T[],
   batchSize: number,
   fn: (item: T) => Promise<void>,
@@ -830,6 +830,92 @@ export async function uploadFiles(
     uploaded.push(await statResolved(dest));
   }
   return uploaded;
+}
+
+export async function writeFileStream(
+  targetPath: string,
+  body: ReadableStream<Uint8Array> | null,
+  options: {
+    mode?: number;
+    mtimeMs?: number;
+    conflict?: "fail" | "overwrite";
+    signal?: AbortSignal;
+  } = {},
+): Promise<FsEntry> {
+  const { mode, mtimeMs, conflict = "fail", signal } = options;
+  throwIfAborted(signal);
+  const abs = normalizePath(targetPath);
+  if (abs === "/") throw new PathError(400, "Invalid file path");
+  validateEntryName(posix.basename(abs));
+  await requireDirectory(posix.dirname(abs));
+
+  const validMode =
+    mode !== undefined && Number.isInteger(mode) && mode >= 0 && mode <= 0o7777 ? mode : undefined;
+  const existed = conflict === "overwrite" ? await pathExists(abs) : false;
+  if (conflict === "fail" && (await pathExists(abs))) {
+    throw new PathError(409, "Already exists");
+  }
+
+  let created = false;
+  let handle: FileHandle | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const onAbort = () => {
+    void reader?.cancel().catch(() => {});
+  };
+
+  try {
+    handle = await open(abs, conflict === "overwrite" ? "w" : "wx", validMode ?? 0o644);
+    created = conflict !== "overwrite" || !existed;
+
+    if (body) {
+      reader = body.getReader();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      while (true) {
+        throwIfAborted(signal);
+        const { done, value } = await reader.read();
+        if (done) break;
+        let offset = 0;
+        while (offset < value.byteLength) {
+          throwIfAborted(signal);
+          const { bytesWritten } = await handle.write(value, offset, value.byteLength - offset);
+          offset += bytesWritten;
+        }
+      }
+    }
+
+    throwIfAborted(signal);
+    await handle.close();
+    handle = undefined;
+
+    if (validMode !== undefined) {
+      await chmod(abs, validMode).catch(() => {});
+    }
+    if (mtimeMs !== undefined && Number.isFinite(mtimeMs)) {
+      const mtime = new Date(mtimeMs);
+      await utimes(abs, mtime, mtime).catch(() => {});
+    }
+    return await statResolved(abs);
+  } catch (err) {
+    await reader?.cancel().catch(() => {});
+    await handle?.close().catch(() => {});
+    if (created) await rm(abs, { force: true }).catch(() => {});
+    throw err;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+export async function createSymlink(targetPath: string, target: string): Promise<FsEntry> {
+  const abs = normalizePath(targetPath);
+  if (abs === "/") throw new PathError(400, "Invalid symlink path");
+  validateEntryName(posix.basename(abs));
+  await requireDirectory(posix.dirname(abs));
+  if (!target || target.includes("\0")) {
+    throw new PathError(400, "Invalid symlink target");
+  }
+  if (await pathExists(abs)) throw new PathError(409, "Already exists");
+  await symlink(target, abs);
+  return statResolved(abs);
 }
 
 export async function compressEntries(

@@ -4,6 +4,7 @@ import {
   Button,
   Group,
   IconBox,
+  IconFile,
   IconFileAlert,
   IconStar,
   IconX,
@@ -24,26 +25,33 @@ import {
   type ClipboxEntry,
   type FavoriteEntry,
   type PathEntry,
+  type ServerInfo,
 } from "../../shared/types";
+import { clipboxItemKey } from "../clipbox";
 import { EntryIcon, EntryRowLabel } from "../fileIcon";
 import { FilterIndicator, FilterInput, useTypeFilter } from "../typeFilter";
 
-interface PathListPopoverProps {
+type ItemStatus = "ok" | "missing" | "offline";
+
+interface PathListPopoverProps<T extends PathEntry> {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
   emptyText: string;
-  items: PathEntry[];
+  items: T[];
   loading?: boolean;
   error?: string | null;
   onRetry?: () => void;
   trigger: ReactNode;
   headerAction?: ReactNode;
   footer?: ReactNode;
-  removeAriaLabel: (item: PathEntry) => string;
+  getKey?: (item: T) => string;
+  getStatus?: (item: T) => ItemStatus;
+  getBadge?: (item: T) => ReactNode;
+  removeAriaLabel: (item: T) => string;
   onRefresh: () => void;
-  onNavigate: (path: string) => void;
-  onRemove: (path: string) => void;
+  onSelect: (item: T) => boolean | void;
+  onRemove: (item: T) => void;
 }
 
 function isNestedOverlay(target: EventTarget | null): boolean {
@@ -52,7 +60,7 @@ function isNestedOverlay(target: EventTarget | null): boolean {
   );
 }
 
-const PathListPopover = ({
+const PathListPopover = <T extends PathEntry>({
   open,
   onOpenChange,
   title,
@@ -64,11 +72,14 @@ const PathListPopover = ({
   trigger,
   headerAction,
   footer,
+  getKey,
+  getStatus,
+  getBadge,
   removeAriaLabel,
   onRefresh,
-  onNavigate,
+  onSelect,
   onRemove,
-}: PathListPopoverProps) => {
+}: PathListPopoverProps<T>) => {
   const isMobile = useMobile();
   const [filter, setFilter] = useState("");
   const [navIdx, setNavIdx] = useState(-1);
@@ -128,18 +139,14 @@ const PathListPopover = ({
   });
 
   const selectItem = useCallback(
-    (item: PathEntry) => {
-      if (!item.entry) {
-        toast.error(`Path not found: ${item.path}`);
-        return;
-      }
+    (item: T) => {
+      if (onSelect(item) === false) return;
       setSkipFinalFocus(true);
       onOpenChange(false);
       setFilter("");
       setNavIdx(-1);
-      onNavigate(item.path);
     },
-    [onNavigate, onOpenChange],
+    [onOpenChange, onSelect],
   );
 
   useEffect(() => {
@@ -270,9 +277,19 @@ const PathListPopover = ({
                 {filteredItems.map((item, idx) => {
                   const isActive = idx === activeIdx;
                   const parent = item.path === "/" ? "" : parentDir(item.path);
-                  const missing = item.entry === null;
+                  const status: ItemStatus = getStatus
+                    ? getStatus(item)
+                    : item.entry
+                      ? "ok"
+                      : "missing";
+                  const badge = getBadge?.(item);
                   return (
-                    <Group key={item.path} isHoverBoundary align="center" gap="xs">
+                    <Group
+                      key={getKey ? getKey(item) : item.path}
+                      isHoverBoundary
+                      align="center"
+                      gap="xs"
+                    >
                       <Button
                         ref={isActive ? activeItemRef : undefined}
                         kind="ghost"
@@ -287,17 +304,20 @@ const PathListPopover = ({
                         <Group isMax min_w={0} align="center" gap="sm">
                           {item.entry ? (
                             <EntryIcon entry={item.entry} />
-                          ) : (
+                          ) : status === "missing" ? (
                             <IconFileAlert size="sm" kind="danger" />
+                          ) : (
+                            <IconFile size="sm" kind="muted" />
                           )}
                           <EntryRowLabel
                             name={item.name}
                             subPath={parent}
                             isMobile={isMobile}
                             isBold={isActive}
-                            danger={missing}
+                            danger={status === "missing"}
                             desktopSubMaxW={6}
                           />
+                          {badge && <Group noShrink>{badge}</Group>}
                         </Group>
                       </Button>
                       <Group noShrink showOnBoundaryHover>
@@ -308,7 +328,7 @@ const PathListPopover = ({
                           ariaLabel={removeAriaLabel(item)}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onRemove(item.path);
+                            onRemove(item);
                             if (!isMobile) focusPopup();
                           }}
                         >
@@ -334,7 +354,6 @@ interface PopoverBaseProps {
   onOpenChange: (open: boolean) => void;
   onRefresh: () => void;
   onNavigate: (path: string) => void;
-  onRemove: (path: string) => void;
 }
 
 export const FavoritesPopover = ({
@@ -343,6 +362,8 @@ export const FavoritesPopover = ({
   error = null,
   disabled = false,
   onRetry,
+  onNavigate,
+  onRemove,
   ...props
 }: PopoverBaseProps & {
   favorites: FavoriteEntry[];
@@ -350,6 +371,7 @@ export const FavoritesPopover = ({
   error?: string | null;
   disabled?: boolean;
   onRetry?: () => void;
+  onRemove: (path: string) => void;
 }) => (
   <PathListPopover
     {...props}
@@ -360,6 +382,14 @@ export const FavoritesPopover = ({
     error={error}
     onRetry={onRetry}
     removeAriaLabel={(item) => `Remove ${item.name} from favorites`}
+    onSelect={(item) => {
+      if (!item.entry) {
+        toast.error(`Path not found: ${item.path}`);
+        return false;
+      }
+      onNavigate(item.path);
+    }}
+    onRemove={(item) => onRemove(item.path)}
     trigger={
       <Button
         kind="ghost"
@@ -376,7 +406,13 @@ export const FavoritesPopover = ({
 
 export const ClipboxPopover = ({
   clipbox,
+  currentServerId,
+  servers,
+  serversLoading = false,
   onClear,
+  onNavigate,
+  onRemove,
+  onNavigateServer,
   destDir,
   canCopyHere = false,
   canMoveHere = false,
@@ -384,15 +420,23 @@ export const ClipboxPopover = ({
   ...props
 }: PopoverBaseProps & {
   clipbox: ClipboxEntry[];
+  currentServerId: string;
+  servers: readonly ServerInfo[];
+  serversLoading?: boolean;
   onClear: () => void;
+  onRemove: (serverId: string, path: string) => void;
+  onNavigateServer: (serverId: string, path: string) => void;
   destDir?: string;
   canCopyHere?: boolean;
   canMoveHere?: boolean;
   onApplyClipbox?: (mode: "copy" | "move", destDir: string) => void;
 }) => {
+  const serverMap = useMemo(() => new Map(servers.map((s) => [s.id, s])), [servers]);
   if (clipbox.length === 0) return null;
 
   const hasPasteActions = Boolean(destDir && onApplyClipbox && (canCopyHere || canMoveHere));
+  const showServerBadges =
+    servers.length > 1 || clipbox.some((item) => item.serverId !== currentServerId);
 
   return (
     <PathListPopover
@@ -400,6 +444,42 @@ export const ClipboxPopover = ({
       title="Clipbox"
       emptyText="Clipbox is empty"
       items={clipbox}
+      getKey={clipboxItemKey}
+      getStatus={(item) => {
+        if (item.missing || (!serversLoading && !serverMap.has(item.serverId))) return "missing";
+        return item.entry ? "ok" : "offline";
+      }}
+      getBadge={
+        showServerBadges
+          ? (item) => {
+              const srv = serverMap.get(item.serverId);
+              const badgeKind =
+                (!serversLoading && !srv) || srv?.status === "error" ? "danger" : "muted";
+              return (
+                <Badge size="xs" kind={badgeKind}>
+                  {srv?.name ?? item.serverId}
+                </Badge>
+              );
+            }
+          : undefined
+      }
+      onSelect={(item) => {
+        const srv = serverMap.get(item.serverId);
+        if (item.missing) {
+          toast.error(`Path not found: ${item.path}`);
+          return false;
+        }
+        if (!serversLoading && !srv) {
+          toast.error(`Unknown server: ${item.serverId}`);
+          return false;
+        }
+        if (item.serverId !== currentServerId) {
+          onNavigateServer(item.serverId, item.path);
+          return;
+        }
+        onNavigate(item.path);
+      }}
+      onRemove={(item) => onRemove(item.serverId, item.path)}
       removeAriaLabel={(item) => `Remove ${item.name} from clipbox`}
       footer={
         hasPasteActions ? (

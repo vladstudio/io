@@ -503,6 +503,63 @@ export class RemoteServerManager {
     return fallbackMessage;
   }
 
+  private async sendUpstream(
+    resolved: RemoteRecord,
+    upstreamPath: string,
+    search: string,
+    init: RequestInit,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    const proc = resolved.proc;
+    const url = `http://127.0.0.1:${resolved.localPort}${upstreamPath}${search}`;
+    const combined = AbortSignal.any([signal, resolved.abort!.signal]);
+    try {
+      return await fetch(url, {
+        ...init,
+        signal: combined,
+        decompress: false,
+      });
+    } catch (err) {
+      if (signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const fallback =
+        isSocketResetError(err) || (err as { code?: string })?.code === "ECONNREFUSED"
+          ? `Lost connection to ${resolved.config.name}`
+          : err instanceof Error
+            ? err.message
+            : "Remote request failed";
+      const message = await this.markIfUnhealthy(resolved, proc, fallback);
+      throw new PathError(502, message);
+    }
+  }
+
+  async fetchUpstream(
+    serverId: string,
+    upstreamPath: string,
+    search = "",
+    init: RequestInit = {},
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const resolved = await this.resolveReadyRecord(serverId, signal);
+    if (resolved instanceof Response) {
+      const body = (await resolved.json().catch(() => null)) as { error?: string } | null;
+      throw new PathError(
+        resolved.status === 499 ? 499 : resolved.status,
+        body?.error || `Server ${serverId} is not ready`,
+      );
+    }
+    const headers = new Headers(init.headers);
+    headers.set("host", `127.0.0.1:${resolved.config.remotePort}`);
+    return this.sendUpstream(
+      resolved,
+      upstreamPath,
+      search,
+      { ...init, headers },
+      signal ?? new AbortController().signal,
+    );
+  }
+
   async proxyHttp(
     serverId: string,
     upstreamPath: string,
@@ -512,30 +569,30 @@ export class RemoteServerManager {
     const resolved = await this.resolveReadyRecord(serverId, req.signal);
     if (resolved instanceof Response) return resolved;
 
-    const proc = resolved.proc;
-    const url = `http://127.0.0.1:${resolved.localPort}${upstreamPath}${search}`;
-    const signal = AbortSignal.any([req.signal, resolved.abort!.signal]);
     try {
-      const upstream = await fetch(url, {
-        method: req.method,
-        headers: forwardedHeaders(req, resolved.config.remotePort),
-        body: req.body,
-        signal,
-        decompress: false,
-      });
+      const upstream = await this.sendUpstream(
+        resolved,
+        upstreamPath,
+        search,
+        {
+          method: req.method,
+          headers: forwardedHeaders(req, resolved.config.remotePort),
+          body: req.body,
+        },
+        req.signal,
+      );
       return new Response(upstream.body, upstream);
     } catch (err) {
-      if (req.signal.aborted) {
+      if (err instanceof DOMException && err.name === "AbortError") {
         return new Response(null, { status: 499 });
       }
-      const fallback =
-        isSocketResetError(err) || (err as { code?: string })?.code === "ECONNREFUSED"
-          ? `Lost connection to ${resolved.config.name}`
-          : err instanceof Error
-            ? err.message
-            : "Remote request failed";
-      const message = await this.markIfUnhealthy(resolved, proc, fallback);
-      return Response.json({ error: message }, { status: 502 });
+      if (err instanceof PathError) {
+        return Response.json({ error: err.message }, { status: err.status });
+      }
+      return Response.json(
+        { error: err instanceof Error ? err.message : "Remote request failed" },
+        { status: 502 },
+      );
     }
   }
 

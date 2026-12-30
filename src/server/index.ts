@@ -3,7 +3,13 @@ import { constants } from "node:os";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import indexHtml from "../client/index.html";
-import { LOCAL_SERVER_ID, type ClientWsMessage, type SortBy, type SortDir } from "../shared/types";
+import {
+  LOCAL_SERVER_ID,
+  type ClientWsMessage,
+  type SortBy,
+  type SortDir,
+  type TransferSource,
+} from "../shared/types";
 import { IoConfigStore } from "./config";
 import {
   archiveResponse,
@@ -11,6 +17,7 @@ import {
   copyEntries,
   createFile,
   createFolder,
+  createSymlink,
   deleteEntries,
   moveEntries,
   PathError,
@@ -24,6 +31,7 @@ import {
   statEntry,
   unzipEntries,
   uploadFiles,
+  writeFileStream,
   writeTextFile,
 } from "./fs";
 import { createGuard } from "./guard";
@@ -33,6 +41,7 @@ import {
   type ProxySocketHandlers,
   type RemoteManagerOptions,
 } from "./remotes";
+import { transferEntries } from "./transfer";
 import { DirWatchManager } from "./watch";
 
 const PUBLIC_DIR = join(import.meta.dir, "../../public");
@@ -176,6 +185,23 @@ function requirePathsList(obj: Record<string, unknown>): string[] {
   throw new PathError(400, "Expected string 'path' or string[] 'paths'");
 }
 
+function requireTransferSources(obj: Record<string, unknown>): TransferSource[] {
+  const raw = obj.sources;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new PathError(400, "Expected non-empty array 'sources'");
+  }
+  return raw.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new PathError(400, "Invalid source entry");
+    }
+    const rec = item as Record<string, unknown>;
+    const serverId = typeof rec.serverId === "string" ? rec.serverId.trim() : "";
+    const path = typeof rec.path === "string" ? rec.path : "";
+    if (!serverId || !path) throw new PathError(400, "Expected source 'serverId' and 'path'");
+    return { serverId, path };
+  });
+}
+
 function parseListParams(url: URL) {
   const showHidden = url.searchParams.get("hidden") !== "0";
   const sortRaw = url.searchParams.get("sort");
@@ -299,6 +325,27 @@ export function createIoServer(options: ServerOptions = {}) {
       );
     }
 
+    if (req.method === "PUT" && path === "/api/file") {
+      srv.timeout(req, 0);
+      const targetPath = requirePathParam(url);
+      const modeRaw = url.searchParams.get("mode");
+      const mtimeRaw = url.searchParams.get("mtimeMs");
+      const conflictRaw = url.searchParams.get("conflict");
+      const mode = modeRaw ? Number(modeRaw) : undefined;
+      const mtimeMs = mtimeRaw ? Number(mtimeRaw) : undefined;
+      const conflict = conflictRaw === "overwrite" ? "overwrite" : "fail";
+      return json(
+        req,
+        await writeFileStream(targetPath, req.body, {
+          mode,
+          mtimeMs,
+          conflict,
+          signal: req.signal,
+        }),
+        201,
+      );
+    }
+
     if (req.method === "GET" && path === "/api/archive") {
       srv.timeout(req, 0);
       return await archiveResponse(url.searchParams.getAll("path"), req.signal);
@@ -364,6 +411,15 @@ export function createIoServer(options: ServerOptions = {}) {
       return json(
         req,
         await createFile(requireString(body, "path"), requireString(body, "name")),
+        201,
+      );
+    }
+
+    if (req.method === "POST" && path === "/api/symlink") {
+      const body = await readJsonObject(req);
+      return json(
+        req,
+        await createSymlink(requireString(body, "path"), requireString(body, "target")),
         201,
       );
     }
@@ -453,6 +509,20 @@ export function createIoServer(options: ServerOptions = {}) {
           return json(req, await remotes.listServers());
         }
 
+        if (req.method === "POST" && path === "/api/transfer") {
+          srv.timeout(req, 0);
+          const body = await readJsonObject(req);
+          const mode = body.mode === "copy" || body.mode === "move" ? body.mode : null;
+          if (!mode) throw new PathError(400, "Expected mode 'copy' or 'move'");
+          const destServerId = requireString(body, "destServerId");
+          const destDir = requireString(body, "destDir");
+          const sources = requireTransferSources(body);
+          return json(
+            req,
+            await transferEntries({ mode, destServerId, destDir, sources }, remotes, req.signal),
+          );
+        }
+
         if (
           req.method === "POST" &&
           path.startsWith("/api/servers/") &&
@@ -501,6 +571,9 @@ export function createIoServer(options: ServerOptions = {}) {
 
         return await handleLocalApi(req, srv, path, url);
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return new Response(null, { status: 499 });
+        }
         if (err instanceof PathError) return json(req, { error: err.message }, err.status);
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code === "ENOENT") return json(req, { error: "Not found" }, 404);

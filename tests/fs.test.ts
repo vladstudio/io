@@ -6,6 +6,7 @@ import {
   buildColumnChain,
   compressEntries,
   copyEntries,
+  createSymlink,
   deleteEntries,
   moveEntries,
   normalizePath,
@@ -14,6 +15,7 @@ import {
   statEntry,
   unzipEntries,
   uploadFiles,
+  writeFileStream,
 } from "../src/server/fs";
 import { isDirEntry, isFileEntry, isPathWithinRoot } from "../src/shared/types";
 
@@ -250,5 +252,45 @@ describe("fs helpers", () => {
     ac.abort();
     await expect(compressEntries([a], ac.signal)).rejects.toThrow("Request aborted");
     await expect(unzipEntries([zip1.path], ac.signal)).rejects.toThrow("Request aborted");
+  });
+
+  test("writeFileStream and createSymlink preserve metadata, reject conflicts, and clean up on abort", async () => {
+    const dir = await makeTempDir();
+    const target = join(dir, "script.sh");
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("#!/bin/sh\necho hi\n"));
+        controller.close();
+      },
+    });
+    const entry = await writeFileStream(target, stream, { mode: 0o755, mtimeMs: 123_456_000 });
+    expect(entry.mode & 0o777).toBe(0o755);
+    expect(Math.trunc(entry.mtimeMs / 1000)).toBe(123_456);
+    expect(await Bun.file(target).text()).toBe("#!/bin/sh\necho hi\n");
+
+    await expect(writeFileStream(target, null, { conflict: "fail" })).rejects.toThrow(
+      "Already exists",
+    );
+
+    const empty = await writeFileStream(join(dir, "empty.txt"), null);
+    expect(empty.size).toBe(0);
+
+    const abortTarget = join(dir, "aborted.bin");
+    const ac = new AbortController();
+    const slowStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        ac.abort();
+      },
+    });
+    await expect(writeFileStream(abortTarget, slowStream, { signal: ac.signal })).rejects.toThrow(
+      "Request aborted",
+    );
+    expect(await Bun.file(abortTarget).exists()).toBe(false);
+
+    const link = await createSymlink(join(dir, "dangling"), "missing-target");
+    expect(link.kind).toBe("symlink");
+    expect(link.broken).toBe(true);
+    expect(link.target).toBe("missing-target");
   });
 });
