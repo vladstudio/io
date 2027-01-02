@@ -1,23 +1,19 @@
+import type { QueryClient } from "@tanstack/react-query";
 import { toast } from "vui";
 import {
   LOCAL_SERVER_ID,
-  apiUrl,
   isPathWithinRoot,
   parentDir,
   type ClipboxEntry,
   type ClipboxItemRef,
+  type DirListing,
   type FsEntry,
   type ServerInfo,
   type ServersResponse,
   type TransferResponse,
 } from "../shared/types";
-import {
-  ApiError,
-  fetchJson,
-  isAbortError,
-  postJson,
-  type useActivities,
-} from "./hooks/useActivities";
+import { ApiError, postJson, type useActivities } from "./hooks/useActivities";
+import { isQueryCancelled, statQuery } from "./query";
 import { createStore, type MutationResult } from "./store";
 
 export const CLIPBOX_STORAGE_KEY = "io:clipbox";
@@ -276,6 +272,7 @@ export function canMoveClipboxTo(
 }
 
 export interface ClipboxDeps {
+  queryClient: QueryClient;
   getServers: () => readonly ServerInfo[];
   refreshServers: () => Promise<ServersResponse | null>;
   runActivity: ReturnType<typeof useActivities>["runActivity"];
@@ -290,9 +287,9 @@ function connectedServerIds(servers: readonly ServerInfo[]): Set<string> {
 }
 
 export function createClipboxController(deps: ClipboxDeps) {
+  const { queryClient } = deps;
   const store = createStore<ClipboxEntry[]>(buildClipboxStubs(loadStoredClipboxItems()));
-  let mountedAc = new AbortController();
-  let refreshAc: AbortController | null = null;
+  let mounted = false;
   let refreshSeq = 0;
 
   const commitClipbox = (
@@ -322,70 +319,43 @@ export function createClipboxController(deps: ClipboxDeps) {
     );
     if (toStat.length === 0) return;
 
-    refreshAc?.abort();
-    const ac = new AbortController();
-    refreshAc = ac;
     const seq = ++refreshSeq;
-    const signal = AbortSignal.any([mountedAc.signal, ac.signal]);
+    const updates = new Map<string, ClipboxEntry>();
 
-    try {
-      const updates = new Map<string, ClipboxEntry>();
-      let saw502 = false;
-
-      await Promise.all(
-        toStat.map(async (item) => {
-          const key = clipboxItemKey(item);
-          try {
-            const entry = await fetchJson<FsEntry>(
-              apiUrl(`/api/stat?${new URLSearchParams({ path: item.path })}`, item.serverId),
-              { signal },
-            );
+    await Promise.all(
+      toStat.map(async (item) => {
+        const key = clipboxItemKey(item);
+        try {
+          const entry = await queryClient.fetchQuery(statQuery(item.serverId, item.path));
+          updates.set(key, {
+            serverId: item.serverId,
+            path: entry.path,
+            name: entry.name,
+            entry,
+          });
+        } catch (err) {
+          if (isQueryCancelled(err)) return;
+          if (err instanceof ApiError && err.status === 404) {
             updates.set(key, {
               serverId: item.serverId,
-              path: entry.path,
-              name: entry.name,
-              entry,
+              path: item.path,
+              name: entryNameFromPath(item.path),
+              entry: null,
+              missing: true,
             });
-          } catch (err) {
-            if (isAbortError(err) || signal.aborted) return;
-            if (err instanceof ApiError && err.status === 404) {
-              updates.set(key, {
-                serverId: item.serverId,
-                path: item.path,
-                name: entryNameFromPath(item.path),
-                entry: null,
-                missing: true,
-              });
-            } else if (err instanceof ApiError && err.status === 502) {
-              saw502 = true;
-            }
           }
-        }),
-      );
+        }
+      }),
+    );
 
-      if (signal.aborted || seq !== refreshSeq) return;
-      if (saw502) void deps.refreshServers();
-      if (updates.size === 0) return;
-
-      commitClipbox(
-        (prev) =>
-          prev.map((item) => {
-            const fresh = updates.get(clipboxItemKey(item));
-            return fresh ?? item;
-          }),
-        true,
-      );
-    } catch {
-      // Ignore abort / background refresh errors
-    } finally {
-      if (refreshAc === ac) refreshAc = null;
-    }
+    if (!mounted || seq !== refreshSeq || updates.size === 0) return;
+    commitClipbox((prev) => prev.map((item) => updates.get(clipboxItemKey(item)) ?? item), true);
   };
 
   const toggleClipbox = (serverId: string, entries: FsEntry[], add: boolean) => {
     const valid = entries.filter((e) => e.path !== "/");
     if (valid.length === 0) return;
-    refreshAc?.abort();
+    refreshSeq += 1;
     commitClipbox((prev) =>
       add
         ? addClipboxEntries(prev, serverId, valid)
@@ -399,12 +369,12 @@ export function createClipboxController(deps: ClipboxDeps) {
   };
 
   const removeFromClipbox = (serverId: string, targetPath: string) => {
-    refreshAc?.abort();
+    refreshSeq += 1;
     commitClipbox((prev) => removeClipboxItems(prev, [{ serverId, path: targetPath }]));
   };
 
   const clearClipbox = () => {
-    refreshAc?.abort();
+    refreshSeq += 1;
     commitClipbox([]);
   };
 
@@ -413,13 +383,8 @@ export function createClipboxController(deps: ClipboxDeps) {
     mutation: { selectPath?: string; removedPaths?: readonly string[] },
   ) => {
     if (!mutation.removedPaths?.length || store.get().length === 0) return;
-    refreshAc?.abort();
+    refreshSeq += 1;
     commitClipbox((prev) => reconcileClipboxMutation(prev, serverId, mutation));
-  };
-
-  const syncServerDir = (serverId: string, changedDir: string, entries: readonly FsEntry[]) => {
-    if (store.get().length === 0) return;
-    commitClipbox((prev) => syncClipboxDirEntries(prev, serverId, changedDir, entries));
   };
 
   const applyClipbox = async (
@@ -457,7 +422,7 @@ export function createClipboxController(deps: ClipboxDeps) {
 
     const commitMove = (moved: readonly ClipboxItemRef[]) => {
       if (moved.length === 0) return undefined;
-      refreshAc?.abort();
+      refreshSeq += 1;
       commitClipbox((prev) => removeClipboxItems(prev, moved));
       return moved
         .filter((s) => s.serverId === destServerId && parentDir(s.path) !== destDir)
@@ -499,10 +464,7 @@ export function createClipboxController(deps: ClipboxDeps) {
         sources.map(async (src): Promise<ClipboxItemRef | null> => {
           if (!connected.has(src.serverId)) return null;
           try {
-            await fetchJson<FsEntry>(
-              apiUrl(`/api/stat?${new URLSearchParams({ path: src.path })}`, src.serverId),
-              { signal: mountedAc.signal },
-            );
+            await queryClient.fetchQuery(statQuery(src.serverId, src.path));
             return null;
           } catch (err) {
             return err instanceof ApiError && err.status === 404 ? src : null;
@@ -522,7 +484,21 @@ export function createClipboxController(deps: ClipboxDeps) {
   };
 
   const mount = () => {
-    mountedAc = new AbortController();
+    mounted = true;
+
+    const unsubCache = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== "success" || store.get().length === 0) {
+        return;
+      }
+      const [prefix, sid, kind, dir] = event.query.queryKey;
+      if (prefix !== "s" || typeof sid !== "string" || kind !== "ls" || typeof dir !== "string") {
+        return;
+      }
+      const listing = event.query.state.data as DirListing | undefined;
+      if (!listing || listing.error) return;
+      commitClipbox((prev) => syncClipboxDirEntries(prev, sid, dir, listing.entries));
+    });
+
     const onStorage = (ev: StorageEvent) => {
       if (ev.key !== null && ev.key !== CLIPBOX_STORAGE_KEY) return;
       const refs = loadStoredClipboxItems();
@@ -533,7 +509,7 @@ export function createClipboxController(deps: ClipboxDeps) {
       ) {
         return;
       }
-      refreshAc?.abort();
+      refreshSeq += 1;
       const byKey = new Map(prev.map((c) => [clipboxItemKey(c), c]));
       const next = refs.map(
         (r) =>
@@ -549,9 +525,10 @@ export function createClipboxController(deps: ClipboxDeps) {
     };
     window.addEventListener("storage", onStorage);
     return () => {
+      mounted = false;
+      refreshSeq += 1;
+      unsubCache();
       window.removeEventListener("storage", onStorage);
-      mountedAc.abort();
-      refreshAc?.abort();
     };
   };
 
@@ -564,7 +541,6 @@ export function createClipboxController(deps: ClipboxDeps) {
       removeFromClipbox,
       clearClipbox,
       reconcileServerMutation,
-      syncServerDir,
       applyClipbox,
     },
   };

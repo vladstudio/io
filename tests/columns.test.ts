@@ -3,11 +3,16 @@ import { CLIPBOX_STORAGE_KEY } from "../src/client/clipbox";
 import { getColumnVisibleEntries } from "../src/client/hooks/columnFilters";
 import { resetSelection } from "../src/client/hooks/selection";
 import type { ActivityContext, ActivityResult } from "../src/client/hooks/useActivities";
-import {
-  createInitialNavigationState,
-  reconcileWatchedDir,
-} from "../src/client/hooks/useNavigation";
+import { createInitialCursor, reconcileWatchedDir } from "../src/client/hooks/useNavigation";
 import { createWorkspaceController } from "../src/client/hooks/useWorkspace";
+import {
+  createIoQueryClient,
+  evictCachedSubtree,
+  patchCachedEntry,
+  queryKeys,
+  resolveCachedEntry,
+  seedCachedEntry,
+} from "../src/client/query";
 import { createStore, readUrlLocation, writeUrlLocation } from "../src/client/store";
 import type { ColumnsResponse, DirListing, FsEntry, ServerInfo } from "../src/shared/types";
 
@@ -123,53 +128,60 @@ describe("store, url & navigation transitions", () => {
     const dirEntry = makeEntry("/dir", { kind: "dir" });
     const sub = makeEntry("/dir/sub", { kind: "dir" });
     const subUpdated = makeEntry("/dir/sub", { kind: "dir", mtimeMs: 3000 });
-    const rootCol = makeDir("/", [dirEntry]);
     const prevCol = makeDir("/dir", [sub, a, b]);
     const base = {
-      ...createInitialNavigationState(false),
-      columns: [rootCol, prevCol],
-      focused: a,
+      ...createInitialCursor(false),
+      dirPaths: ["/", "/dir"],
+      focusedPath: a.path,
       activePath: a.path,
       selection: resetSelection(a.path),
-      inspectFolder: sub,
+      inspectPath: sub.path,
     };
 
-    // Normal refresh preserves focus & inspector, refreshes their metadata, and keeps untouched columns identical
-    const res1 = reconcileWatchedDir(base, "/dir", makeDir("/dir", [subUpdated, aUpdated, b]));
+    // Normal refresh preserves open columns, focus path, and inspector path
+    const res1 = reconcileWatchedDir(
+      base,
+      "/dir",
+      prevCol,
+      makeDir("/dir", [subUpdated, aUpdated, b]),
+    );
     expect(res1?.refreshInspectPath).toBeUndefined();
-    expect(res1?.state.columns[0]).toBe(rootCol);
-    expect(res1?.state.focused).toBe(aUpdated);
-    expect(res1?.state.inspectFolder).toBe(subUpdated);
+    expect(res1?.cursor.dirPaths).toEqual(["/", "/dir"]);
+    expect(res1?.cursor.focusedPath).toBe(a.path);
+    expect(res1?.cursor.inspectPath).toBe(sub.path);
 
     // Self-inspected directory triggers stat refresh
     const selfInspectRes = reconcileWatchedDir(
-      { ...base, inspectFolder: dirEntry },
+      { ...base, inspectPath: dirEntry.path },
       "/dir",
+      prevCol,
       makeDir("/dir", [sub, a, b]),
     );
     expect(selfInspectRes?.refreshInspectPath).toBe("/dir");
 
     // Vanished focused entry falls back to sibling at same index
-    const res2 = reconcileWatchedDir(base, "/dir", makeDir("/dir", [sub, b]));
-    expect(res2?.focusFallbackColIdx).toBe(1);
-    expect(res2?.state.focused?.path).toBe(b.path);
-    expect(res2?.state.selection.selectedPaths).toEqual([b.path]);
-    expect(res2?.state.inspectFolder).toBeNull();
+    const res2 = reconcileWatchedDir(base, "/dir", prevCol, makeDir("/dir", [sub, b]));
+    expect(res2?.focusFallback?.colIdx).toBe(1);
+    expect(res2?.focusFallback?.entry?.path).toBe(b.path);
+    expect(res2?.cursor.focusedPath).toBe(b.path);
+    expect(res2?.cursor.selection.selectedPaths).toEqual([b.path]);
+    expect(res2?.cursor.inspectPath).toBeNull();
 
     // Vanished open child column truncates columns and falls back inside parent
     const nested = {
-      ...createInitialNavigationState(false),
-      columns: [rootCol, prevCol, makeDir("/dir/sub", [makeEntry("/dir/sub/x.txt")])],
-      focused: makeEntry("/dir/sub/x.txt"),
+      ...createInitialCursor(false),
+      dirPaths: ["/", "/dir", "/dir/sub"],
+      focusedPath: "/dir/sub/x.txt",
       activePath: "/dir/sub/x.txt",
       selection: resetSelection("/dir/sub/x.txt"),
-      inspectFolder: sub,
+      inspectPath: sub.path,
     };
-    const res3 = reconcileWatchedDir(nested, "/dir", makeDir("/dir", [a, b]));
-    expect(res3?.state.columns.map((c) => c.path)).toEqual(["/", "/dir"]);
-    expect(res3?.focusFallbackColIdx).toBe(1);
-    expect(res3?.state.focused?.path).toBe(a.path);
-    expect(res3?.state.inspectFolder).toBeNull();
+    const res3 = reconcileWatchedDir(nested, "/dir", prevCol, makeDir("/dir", [a, b]));
+    expect(res3?.cursor.dirPaths).toEqual(["/", "/dir"]);
+    expect(res3?.focusFallback?.colIdx).toBe(1);
+    expect(res3?.focusFallback?.entry?.path).toBe(a.path);
+    expect(res3?.cursor.focusedPath).toBe(a.path);
+    expect(res3?.cursor.inspectPath).toBeNull();
   });
 
   test("readUrlLocation and writeUrlLocation track serverId, path, and history ioPrev state", () => {
@@ -226,6 +238,36 @@ describe("store, url & navigation transitions", () => {
       } else {
         (globalThis as { window: unknown }).window = prevWindow;
       }
+    }
+  });
+
+  test("query cache helpers isolate servers, patch parent listings, and evict subtrees cleanly", () => {
+    const qc = createIoQueryClient();
+    try {
+      const localA = makeEntry("/dir/a.txt", { mtimeMs: 100 });
+      const nasA = makeEntry("/dir/a.txt", { mtimeMs: 200 });
+      qc.setQueryData(queryKeys.ls("local", "/dir"), makeDir("/dir", [localA]));
+      qc.setQueryData(queryKeys.ls("nas", "/dir"), makeDir("/dir", [nasA]));
+      qc.setQueryData(queryKeys.ls("local", "/dir/sub"), makeDir("/dir/sub", []));
+      qc.setQueryData(queryKeys.text("local", "/dir/a.txt", 100), { content: "hi" });
+      seedCachedEntry(qc, "local", makeEntry("/restricted/secret.txt"));
+
+      const updatedLocalA = makeEntry("/dir/a.txt", { mtimeMs: 999 });
+      patchCachedEntry(qc, "local", updatedLocalA);
+      expect(resolveCachedEntry(qc, "local", "/dir/a.txt")).toBe(updatedLocalA);
+      expect(resolveCachedEntry(qc, "nas", "/dir/a.txt")).toBe(nasA);
+      expect(resolveCachedEntry(qc, "local", "/restricted/secret.txt")?.path).toBe(
+        "/restricted/secret.txt",
+      );
+
+      evictCachedSubtree(qc, "local", ["/dir"]);
+      expect(qc.getQueryData(queryKeys.ls("local", "/dir"))).toBeUndefined();
+      expect(qc.getQueryData(queryKeys.ls("local", "/dir/sub"))).toBeUndefined();
+      expect(qc.getQueryData(queryKeys.text("local", "/dir/a.txt", 100))).toBeUndefined();
+      // Other server's identical path is untouched
+      expect(resolveCachedEntry(qc, "nas", "/dir/a.txt")).toBe(nasA);
+    } finally {
+      qc.clear();
     }
   });
 });
@@ -742,6 +784,13 @@ describe("unified workspace controller", () => {
         return Promise.resolve(Response.json(columnsPayload(path)));
       }
       if (url.startsWith("/api/ls?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        if (path === "/home/slow") {
+          return new Promise<Response>((resolve) => {
+            releaseSecondLs = () =>
+              resolve(Response.json(makeDir("/home/slow", [makeEntry("/home/slow/a.txt")])));
+          });
+        }
         lsAttempt += 1;
         const attempt = lsAttempt;
         if (attempt === 1) {
@@ -800,10 +849,25 @@ describe("unified workspace controller", () => {
       await Promise.all([r1, r2]);
       expect(ctrl.nav.store.get().columns[1]!.entries.map((e) => e.name)).toEqual(["fresh.txt"]);
 
+      // Opening folder info while a folder column is still loading must not cancel or stall loading
+      releaseSecondLs = null;
+      const openSlow = ctrl.actions.openEntry(
+        makeEntry("/home/slow", { kind: "dir" }),
+        1,
+        "single",
+      );
+      await expect.poll(() => releaseSecondLs !== null, { timeout: 1000 }).toBe(true);
+      await ctrl.actions.openFolderInfo("/home");
+      expect(ctrl.nav.store.get().inspectFolder?.path).toBe("/home");
+      releaseSecondLs!();
+      await openSlow;
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home", "/home/slow"]);
+      expect(ctrl.nav.store.get().loading).toBe(false);
+
       // HTTP 502 from navigation requests triggers refreshServers
       const serversBefore502 = serversCalls;
       failStatWith502 = true;
-      await ctrl.actions.openFolderInfo("/home");
+      await ctrl.actions.openFolderInfo("/home/slow");
       await expect.poll(() => serversCalls, { timeout: 1000 }).toBe(serversBefore502 + 1);
     } finally {
       unmount();

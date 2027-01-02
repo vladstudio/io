@@ -10,6 +10,7 @@ import {
   type PreparedArchiveResponse,
 } from "../../shared/types";
 import { createClipboxController, entryNameFromPath } from "../clipbox";
+import { createIoQueryClient } from "../query";
 import { getColumnFilter, getColumnVisibleEntries, resolveActiveColIdx } from "./columnFilters";
 import { postJson, triggerDownload, uploadWithProgress, type useActivities } from "./useActivities";
 import { createNavigationController } from "./useNavigation";
@@ -24,14 +25,16 @@ export function createWorkspaceController({
 }: {
   runActivity: ReturnType<typeof useActivities>["runActivity"];
 }) {
-  let session!: ReturnType<typeof createServerSession>;
   let nav!: ReturnType<typeof createNavigationController>;
   let clipbox!: ReturnType<typeof createClipboxController>;
+  let session!: ReturnType<typeof createServerSession>;
+  const queryClient = createIoQueryClient(() => void session.actions.refreshServers());
 
   session = createServerSession({
+    queryClient,
     getWatchedDirs: () => nav.store.get().columns.map((c) => c.path),
     getActivePath: () => nav.store.get().activePath,
-    onReset: () => nav.resetForServerSwitch(),
+    onReset: (prevServerId) => nav.resetForServerSwitch(prevServerId),
     onReady: (targetPath, opts) => nav.loadChain(targetPath, opts),
     onWsEvent: (ev) => {
       if (ev.type === "changed") {
@@ -45,18 +48,18 @@ export function createWorkspaceController({
   });
 
   clipbox = createClipboxController({
+    queryClient,
     getServers: session.getServers,
     refreshServers: session.actions.refreshServers,
     runActivity,
   });
 
   nav = createNavigationController({
+    queryClient,
     initialLoading: session.initialServerId === LOCAL_SERVER_ID,
     getServerId: session.getServerId,
     getSessionSignal: session.getSessionSignal,
-    on502: () => void session.actions.refreshServers(),
     rememberPath: session.rememberPath,
-    onDirSynced: (serverId, dir, entries) => clipbox.actions.syncServerDir(serverId, dir, entries),
     onReconcileClipbox: (serverId, mutation) =>
       clipbox.actions.reconcileServerMutation(serverId, mutation),
   });
@@ -226,6 +229,7 @@ export function createWorkspaceController({
   };
 
   const mount = () => {
+    const navCleanup = nav.mount();
     const clipboxCleanup = clipbox.mount();
     let lastCols = nav.store.get().columns;
     const unsubWatch = nav.store.subscribe(() => {
@@ -239,12 +243,15 @@ export function createWorkspaceController({
     return () => {
       sessionCleanup();
       unsubWatch();
+      navCleanup();
       clipboxCleanup();
       nav.abortAll();
+      queryClient.clear();
     };
   };
 
   return {
+    queryClient,
     session,
     nav,
     clipbox,
@@ -324,6 +331,7 @@ export function useWorkspace({
   const favoritePaths = useMemo(() => new Set(favorites.map((f) => f.path)), [favorites]);
 
   return {
+    queryClient: ctrl.queryClient,
     session: {
       serverId,
       servers,

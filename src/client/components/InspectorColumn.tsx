@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import {
   AlertDialog,
   Badge,
@@ -43,7 +44,8 @@ import {
 } from "../../shared/types";
 import { renderCommandMenuItems, type Command } from "../commands";
 import { EntryIcon, getPreviewKind } from "../fileIcon";
-import { ApiError, fetchJson, isAbortError } from "../hooks/useActivities";
+import { ApiError, fetchJson } from "../hooks/useActivities";
+import { patchCachedEntry, queryKeys, textQuery as textQueryOptions } from "../query";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -150,7 +152,6 @@ interface InspectorColumnProps {
   onClose?: () => void;
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
-  onEntryUpdated: (entry: FsEntry, serverId: string) => void;
 }
 
 export const InspectorColumn = ({
@@ -163,8 +164,8 @@ export const InspectorColumn = ({
   onClose,
   expanded = false,
   onExpandedChange,
-  onEntryUpdated,
 }: InspectorColumnProps) => {
+  const queryClient = useQueryClient();
   const isDir = isDirEntry(entry);
   const isOther = entry.kind === "other" || entry.targetKind === "other";
   const hasPreview = !isDir && !entry.broken && !isOther;
@@ -172,86 +173,45 @@ export const InspectorColumn = ({
   const isTextPreview = hasPreview && (previewKind === "text" || previewKind === "markdown");
 
   const [rawMarkdown, setRawMarkdown] = useState(false);
-  const [preview, setPreview] = useState<TextPreviewResponse | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-
-  const [editing, setEditing] = useState(false);
+  const [editSession, setEditSession] = useState<{
+    snapshot: TextPreviewResponse;
+    entryMtimeMs: number;
+  } | null>(null);
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
-  const [externalConflict, setExternalConflict] = useState(false);
+  const [conflict409, setConflict409] = useState(false);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
-  const [reloadTick, setReloadTick] = useState(0);
 
-  const mountedRef = useRef(true);
-  const editingRef = useRef(editing);
-  editingRef.current = editing;
   const savingRef = useRef(false);
-  const loadedRef = useRef<{ mtimeMs: number; reloadTick: number } | null>(null);
   const previewWrapRef = useRef<HTMLDivElement>(null);
   const editorWrapRef = useRef<HTMLDivElement>(null);
   const scrollRatioRef = useRef(0);
   const pendingBackRef = useRef(false);
 
-  const isDirty = Boolean(editing && preview && draft !== preview.content);
+  const editing = editSession !== null;
+  const textQuery = useQuery({
+    ...textQueryOptions(serverId, entry.path, entry.mtimeMs),
+    enabled: isTextPreview && !editing,
+    placeholderData: keepPreviousData,
+  });
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  // Fetch text preview lazily on mount, disk mtime change, or canceled conflict
-  useEffect(() => {
-    if (!isTextPreview) {
-      loadedRef.current = null;
-      setPreview(null);
-      setPreviewLoading(false);
-      setPreviewError(null);
-      return;
-    }
-
-    if (editingRef.current) {
-      if (
-        !savingRef.current &&
-        loadedRef.current !== null &&
-        entry.mtimeMs !== loadedRef.current.mtimeMs
-      ) {
-        setExternalConflict(true);
-      }
-      return;
-    }
-
-    const loaded = loadedRef.current;
-    if (loaded && loaded.mtimeMs === entry.mtimeMs && loaded.reloadTick === reloadTick) {
-      return;
-    }
-
-    const ac = new AbortController();
-    setPreviewLoading(true);
-    setPreviewError(null);
-
-    fetchJson<TextPreviewResponse>(
-      apiUrl(`/api/text?${new URLSearchParams({ path: entry.path })}`, serverId),
-      { signal: ac.signal },
-    )
-      .then((data) => {
-        if (ac.signal.aborted) return;
-        loadedRef.current = { mtimeMs: data.mtimeMs, reloadTick };
-        setPreview(data);
-        setExternalConflict(false);
-      })
-      .catch((err) => {
-        if (ac.signal.aborted || isAbortError(err)) return;
-        setPreviewError(err instanceof Error ? err.message : "Failed to load file");
-      })
-      .finally(() => {
-        if (!ac.signal.aborted) setPreviewLoading(false);
-      });
-
-    return () => ac.abort();
-  }, [entry.path, entry.mtimeMs, isTextPreview, reloadTick, serverId]);
+  const preview = editSession?.snapshot ?? textQuery.data ?? null;
+  const previewLoading =
+    isTextPreview && !editing && textQuery.isPending && textQuery.fetchStatus === "fetching";
+  const previewError =
+    isTextPreview && !editing && textQuery.isError
+      ? textQuery.error instanceof Error
+        ? textQuery.error.message
+        : "Failed to load file"
+      : null;
+  const externalConflict = Boolean(
+    editSession &&
+    (conflict409 ||
+      (!saving &&
+        entry.mtimeMs !== editSession.entryMtimeMs &&
+        entry.mtimeMs !== editSession.snapshot.mtimeMs)),
+  );
+  const isDirty = Boolean(editSession && draft !== editSession.snapshot.content);
 
   const resolveMarkdownImage = useCallback(
     (src: string) => {
@@ -282,8 +242,8 @@ export const InspectorColumn = ({
     if (!preview || preview.binary || preview.truncated) return;
     captureScrollRatio(previewWrapRef.current?.querySelector(".scroll-area-viewport"));
     setDraft(preview.content);
-    setExternalConflict(false);
-    setEditing(true);
+    setConflict409(false);
+    setEditSession({ snapshot: preview, entryMtimeMs: entry.mtimeMs });
     requestAnimationFrame(() => {
       restoreScrollRatio(editorWrapRef.current?.querySelector("textarea"));
     });
@@ -295,9 +255,10 @@ export const InspectorColumn = ({
     captureScrollRatio(editorWrapRef.current?.querySelector("textarea"));
     const hadConflict = externalConflict;
     setConfirmDiscardOpen(false);
-    setEditing(false);
-    setExternalConflict(false);
-    if (hadConflict) setReloadTick((n) => n + 1);
+    setEditSession(null);
+    setConflict409(false);
+    if (hadConflict)
+      void queryClient.invalidateQueries({ queryKey: queryKeys.text(serverId, entry.path) });
     requestAnimationFrame(() => {
       restoreScrollRatio(previewWrapRef.current?.querySelector(".scroll-area-viewport"));
     });
@@ -323,7 +284,7 @@ export const InspectorColumn = ({
   };
 
   const saveEdit = async () => {
-    if (!preview || savingRef.current) return;
+    if (!editSession || savingRef.current) return;
     const targetPath = entry.path;
     const targetName = entry.name;
     const savedDraft = draft;
@@ -337,37 +298,35 @@ export const InspectorColumn = ({
         body: JSON.stringify({
           path: targetPath,
           content: savedDraft,
-          expectedMtimeMs: externalConflict ? undefined : preview.mtimeMs,
+          expectedMtimeMs: externalConflict ? undefined : editSession.snapshot.mtimeMs,
         }),
       });
-      if (mountedRef.current) {
-        loadedRef.current = { mtimeMs: updated.mtimeMs, reloadTick };
-        setPreview({
+      queryClient.setQueryData<TextPreviewResponse>(
+        queryKeys.text(serverId, updated.path, updated.mtimeMs),
+        {
           path: updated.path,
           content: savedDraft,
           size: updated.size,
           mtimeMs: updated.mtimeMs,
           truncated: false,
           binary: false,
-        });
-        setEditing(false);
-        setExternalConflict(false);
-        requestAnimationFrame(() => {
-          restoreScrollRatio(previewWrapRef.current?.querySelector(".scroll-area-viewport"));
-        });
-      }
-      onEntryUpdated(updated, serverId);
+        },
+      );
+      patchCachedEntry(queryClient, serverId, updated);
+      setEditSession(null);
+      setConflict409(false);
+      requestAnimationFrame(() => {
+        restoreScrollRatio(previewWrapRef.current?.querySelector(".scroll-area-viewport"));
+      });
       toast(`Saved ${targetName}`);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && mountedRef.current) {
-        setExternalConflict(true);
+      if (err instanceof ApiError && err.status === 409) {
+        setConflict409(true);
       }
       toast.error(err instanceof Error ? err.message : "Failed to save file");
     } finally {
-      if (mountedRef.current) {
-        savingRef.current = false;
-        setSaving(false);
-      }
+      savingRef.current = false;
+      setSaving(false);
     }
   };
 

@@ -1,3 +1,4 @@
+import { QueryClientProvider } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import {
@@ -525,7 +526,6 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       onClose={!isMobile && inspectFolder ? closeInspector : undefined}
       expanded={inspectorExpanded}
       onExpandedChange={!isMobile ? setInspectorExpanded : undefined}
-      onEntryUpdated={navActions.updateEntry}
     />
   ) : null;
 
@@ -805,11 +805,13 @@ export function App() {
   const workspace = useWorkspace({ runActivity: activitiesState.runActivity });
 
   return (
-    <Workspace
-      key={workspace.session.serverId}
-      workspace={workspace}
-      activitiesState={activitiesState}
-      isMobile={isMobile}
-    />
+    <QueryClientProvider client={workspace.queryClient}>
+      <Workspace
+        key={workspace.session.serverId}
+        workspace={workspace}
+        activitiesState={activitiesState}
+        isMobile={isMobile}
+      />
+    </QueryClientProvider>
   );
 }

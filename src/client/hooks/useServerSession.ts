@@ -1,3 +1,4 @@
+import type { QueryClient } from "@tanstack/react-query";
 import { toast } from "vui";
 import {
   LOCAL_SERVER,
@@ -9,8 +10,12 @@ import {
   type ServerWsMessage,
   type ServersResponse,
 } from "../../shared/types";
+import { favoritesQuery, queryKeys, serversQuery } from "../query";
 import { createAbortSlot, createStore, readUrlLocation, writeUrlLocation } from "../store";
 import { ApiError, fetchJson, isAbortError } from "./useActivities";
+
+const DEFAULT_SERVERS: ServerInfo[] = [LOCAL_SERVER];
+const EMPTY_FAVORITES: FavoriteEntry[] = [];
 
 export interface ServerSessionState {
   serverId: string;
@@ -24,9 +29,10 @@ export interface ServerSessionState {
 }
 
 export interface ServerSessionDeps {
+  queryClient: QueryClient;
   getWatchedDirs: () => string[];
   getActivePath: () => string;
-  onReset: () => void;
+  onReset: (prevServerId: string) => void;
   onReady: (
     targetPath: string | null,
     opts: { replaceUrl: boolean; clearFilter: boolean },
@@ -43,15 +49,16 @@ function isServerReady(state: Pick<ServerSessionState, "serverId" | "servers">):
 }
 
 export function createServerSession(deps: ServerSessionDeps) {
+  const { queryClient } = deps;
   const initial =
     typeof window !== "undefined" ? readUrlLocation() : { serverId: LOCAL_SERVER_ID, path: null };
 
   const store = createStore<ServerSessionState>({
     serverId: initial.serverId,
-    servers: [LOCAL_SERVER],
+    servers: DEFAULT_SERVERS,
     serversLoading: true,
     wsConnected: true,
-    favorites: [],
+    favorites: EMPTY_FAVORITES,
     favoritesLoading: false,
     favoritesError: null,
   });
@@ -62,31 +69,29 @@ export function createServerSession(deps: ServerSessionDeps) {
 
   let mountedAc = new AbortController();
   let sessionAc = new AbortController();
-  const serversSlot = createAbortSlot(() => mountedAc.signal);
   const connectSlot = createAbortSlot(() => sessionAc.signal);
-  const favSlot = createAbortSlot(() => sessionAc.signal);
 
   let favQueue: Promise<void> = Promise.resolve();
   let favPendingMutations = 0;
   let ws: WebSocket | null = null;
   let wsCleanup: (() => void) | null = null;
   let lastSentDirs: string[] | null = null;
-  let inFlightServers: Promise<ServersResponse | null> | null = null;
   let prevConnected = new Set<string>();
 
   const getServerId = () => store.get().serverId;
   const getSessionSignal = () => sessionAc.signal;
   const getServers = () => store.get().servers;
+  const getServer = (id = getServerId()) => store.get().servers.find((s) => s.id === id);
   const rememberPath = (serverId: string, path: string) => {
     if (path) lastPathByServer.set(serverId, path);
   };
   const defaultPathFor = (id: string) =>
-    lastPathByServer.get(id) ?? store.get().servers.find((s) => s.id === id)?.defaultPath ?? null;
+    lastPathByServer.get(id) ?? getServer(id)?.defaultPath ?? null;
 
-  const syncConnected = () => {
+  const syncConnected = (servers: readonly ServerInfo[]) => {
     const connected = new Set<string>();
     let added = false;
-    for (const srv of store.get().servers) {
+    for (const srv of servers) {
       if (srv.kind === "local" || srv.status === "connected") {
         connected.add(srv.id);
         if (!prevConnected.has(srv.id)) added = true;
@@ -96,83 +101,74 @@ export function createServerSession(deps: ServerSessionDeps) {
     if (added) deps.onServersConnected();
   };
 
-  const patchServer = (info: ServerInfo) => {
+  const syncFromCache = (serverId = getServerId()) => {
+    const srvState = queryClient.getQueryState<ServersResponse>(queryKeys.servers());
+    const servers = srvState?.data?.servers ?? DEFAULT_SERVERS;
+    const serversLoading = srvState ? srvState.fetchStatus === "fetching" : true;
+    const configError = srvState?.data?.configError;
+
+    const favState = queryClient.getQueryState<FavoritesResponse>(queryKeys.favorites(serverId));
+    const favorites = favState?.data?.favorites ?? EMPTY_FAVORITES;
+    const favoritesLoading = favState?.fetchStatus === "fetching";
+    const favoritesError =
+      favState?.status === "error" && favState.fetchStatus !== "fetching"
+        ? favState.error instanceof Error
+          ? favState.error.message
+          : "Failed to load favorites"
+        : null;
+
+    const prevServers = store.get().servers;
     store.set((s) => {
-      const idx = s.servers.findIndex((srv) => srv.id === info.id);
-      if (idx === -1) return s;
-      const servers = [...s.servers];
-      servers[idx] = info;
-      return { ...s, servers };
-    });
-    syncConnected();
-  };
-
-  const refreshServers = (): Promise<ServersResponse | null> => {
-    if (inFlightServers) return inFlightServers;
-    const req = serversSlot.start();
-    store.set((s) => (s.serversLoading ? s : { ...s, serversLoading: true }));
-
-    const promise = fetchJson<ServersResponse>("/api/servers", { signal: req.signal })
-      .then((res) => {
-        if (req.signal.aborted) return null;
-        store.set((s) => ({
-          ...s,
-          servers: res.servers,
-          serversLoading: false,
-          configError: res.configError,
-        }));
-        syncConnected();
-        return res;
-      })
-      .catch((err) => {
-        if (!isAbortError(err) && !req.signal.aborted) {
-          store.set((s) => (s.serversLoading ? { ...s, serversLoading: false } : s));
-        }
-        return null;
-      })
-      .finally(() => {
-        req.done();
-        if (inFlightServers === promise) inFlightServers = null;
-      });
-    inFlightServers = promise;
-    return promise;
-  };
-
-  const refreshFavorites = async () => {
-    if (favPendingMutations > 0) return;
-    const serverId = getServerId();
-    const req = favSlot.start();
-    store.set((s) => ({ ...s, favoritesLoading: true, favoritesError: null }));
-
-    try {
-      const res = await fetchJson<FavoritesResponse>(apiUrl("/api/favorites", serverId), {
-        signal: req.signal,
-      });
-      if (!req.signal.aborted && favPendingMutations === 0 && getServerId() === serverId) {
-        store.set((s) => ({
-          ...s,
-          favorites: res.favorites,
-          favoritesLoading: false,
-          favoritesError: null,
-        }));
-      }
-    } catch (err) {
       if (
-        isAbortError(err) ||
-        req.signal.aborted ||
-        favPendingMutations > 0 ||
-        getServerId() !== serverId
+        s.serverId === serverId &&
+        s.servers === servers &&
+        s.serversLoading === serversLoading &&
+        s.configError === configError &&
+        s.favorites === favorites &&
+        s.favoritesLoading === favoritesLoading &&
+        s.favoritesError === favoritesError
       ) {
-        return;
+        return s;
       }
-      if (err instanceof ApiError && err.status === 502) void refreshServers();
-      store.set((s) => ({
+      return {
         ...s,
-        favoritesLoading: false,
-        favoritesError: err instanceof Error ? err.message : "Failed to load favorites",
-      }));
-    } finally {
-      req.done();
+        serverId,
+        servers,
+        serversLoading,
+        configError,
+        favorites,
+        favoritesLoading,
+        favoritesError,
+      };
+    });
+    if (servers !== prevServers && !mountedAc.signal.aborted) syncConnected(servers);
+  };
+
+  const patchServer = (info: ServerInfo) => {
+    const cur = queryClient.getQueryData<ServersResponse>(queryKeys.servers());
+    if (!cur) return;
+    const idx = cur.servers.findIndex((srv) => srv.id === info.id);
+    if (idx === -1) return;
+    const servers = [...cur.servers];
+    servers[idx] = info;
+    queryClient.setQueryData<ServersResponse>(queryKeys.servers(), { ...cur, servers });
+  };
+
+  const refreshServers = async (): Promise<ServersResponse | null> => {
+    try {
+      const res = await queryClient.fetchQuery(serversQuery());
+      return mountedAc.signal.aborted ? null : res;
+    } catch {
+      return null;
+    }
+  };
+
+  const refreshFavorites = async (): Promise<void> => {
+    if (favPendingMutations > 0) return;
+    try {
+      await queryClient.fetchQuery(favoritesQuery(getServerId()));
+    } catch {
+      // QueryCache records error state & reports 502s globally
     }
   };
 
@@ -180,7 +176,7 @@ export function createServerSession(deps: ServerSessionDeps) {
     if (paths.length === 0) return Promise.resolve();
     const serverId = getServerId();
     const signal = sessionAc.signal;
-    favSlot.abort();
+    void queryClient.cancelQueries({ queryKey: queryKeys.favorites(serverId), exact: true });
     favPendingMutations += 1;
 
     const task = favQueue.then(async () => {
@@ -192,13 +188,8 @@ export function createServerSession(deps: ServerSessionDeps) {
           body: JSON.stringify({ paths }),
           signal,
         });
-        if (!signal.aborted && getServerId() === serverId) {
-          store.set((s) => ({
-            ...s,
-            favorites: res.favorites,
-            favoritesLoading: false,
-            favoritesError: null,
-          }));
+        if (!signal.aborted) {
+          queryClient.setQueryData<FavoritesResponse>(queryKeys.favorites(serverId), res);
         }
         toast(
           `${add ? "Added" : "Removed"} ${paths.length === 1 ? "" : `${paths.length} `}${add ? "to" : "from"} favorites`,
@@ -376,26 +367,21 @@ export function createServerSession(deps: ServerSessionDeps) {
     nextServerId: string,
     { rememberCurrent, clearFilter }: { rememberCurrent: boolean; clearFilter: boolean },
   ) => {
+    const prevServerId = getServerId();
     const remembered = deps.getActivePath() || pendingTargetPath;
-    if (rememberCurrent && remembered) lastPathByServer.set(getServerId(), remembered);
+    if (rememberCurrent && remembered) lastPathByServer.set(prevServerId, remembered);
 
     connectSlot.abort();
-    favSlot.abort();
+    void queryClient.cancelQueries({ queryKey: queryKeys.favorites(prevServerId), exact: true });
     favPendingMutations = 0;
     sessionAc.abort();
     sessionAc = new AbortController();
     stopWs();
     pendingTargetPath = null;
     pendingClearFilter = clearFilter;
-    store.set((s) => ({
-      ...s,
-      serverId: nextServerId,
-      wsConnected: true,
-      favorites: [],
-      favoritesLoading: false,
-      favoritesError: null,
-    }));
-    deps.onReset();
+    store.set((s) => ({ ...s, serverId: nextServerId, wsConnected: true }));
+    syncFromCache(nextServerId);
+    deps.onReset(prevServerId);
   };
 
   const activateServer = async (
@@ -413,7 +399,7 @@ export function createServerSession(deps: ServerSessionDeps) {
       pendingClearFilter = clearFilter;
     }
 
-    const knownSrv = store.get().servers.find((item) => item.id === nextServerId);
+    const knownSrv = getServer(nextServerId);
     pendingTargetPath = targetPath ?? knownSrv?.defaultPath ?? null;
     writeUrlLocation(pendingTargetPath, nextServerId, replaceUrl);
 
@@ -423,7 +409,7 @@ export function createServerSession(deps: ServerSessionDeps) {
       if (signal.aborted || getServerId() !== nextServerId) return;
     }
 
-    const srv = store.get().servers.find((item) => item.id === nextServerId);
+    const srv = getServer(nextServerId);
     if (!srv) return;
 
     pendingTargetPath = pendingTargetPath ?? srv.defaultPath ?? null;
@@ -440,11 +426,11 @@ export function createServerSession(deps: ServerSessionDeps) {
 
   const reconnectServer = async () => {
     const targetServerId = getServerId();
-    let srv = store.get().servers.find((item) => item.id === targetServerId);
+    let srv = getServer(targetServerId);
     if (!srv) {
       await refreshServers();
       if (mountedAc.signal.aborted || getServerId() !== targetServerId) return;
-      srv = store.get().servers.find((item) => item.id === targetServerId);
+      srv = getServer(targetServerId);
       if (!srv) return;
     }
 
@@ -460,7 +446,7 @@ export function createServerSession(deps: ServerSessionDeps) {
 
   const switchServer = async (nextServerId: string, targetPath?: string) => {
     if (nextServerId === getServerId()) {
-      const active = store.get().servers.find((s) => s.id === nextServerId);
+      const active = getServer(nextServerId);
       if (active && active.status !== "connected" && active.status !== "connecting") {
         await reconnectServer();
       }
@@ -477,6 +463,17 @@ export function createServerSession(deps: ServerSessionDeps) {
     mountedAc = new AbortController();
     sessionAc = new AbortController();
     prevConnected = new Set();
+
+    const unsubCache = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" && event.type !== "removed") return;
+      const key = event.query.queryKey;
+      if (
+        key[0] === "servers" ||
+        (key[0] === "s" && key[1] === getServerId() && key[2] === "favorites")
+      ) {
+        syncFromCache();
+      }
+    });
 
     const onPopState = () => {
       const loc = readUrlLocation();
@@ -499,7 +496,8 @@ export function createServerSession(deps: ServerSessionDeps) {
     window.addEventListener("popstate", onPopState);
 
     const loc = readUrlLocation();
-    syncConnected();
+    syncFromCache(loc.serverId);
+    syncConnected(store.get().servers);
     if (loc.serverId === LOCAL_SERVER_ID) {
       void refreshServers();
       void startConnection(loc.path, { replaceUrl: true, clearFilter: false });
@@ -512,14 +510,12 @@ export function createServerSession(deps: ServerSessionDeps) {
     }
 
     return () => {
+      unsubCache();
       window.removeEventListener("popstate", onPopState);
       lastPathByServer.clear();
-      inFlightServers = null;
       mountedAc.abort();
       sessionAc.abort();
-      serversSlot.abort();
       connectSlot.abort();
-      favSlot.abort();
       stopWs();
     };
   };
