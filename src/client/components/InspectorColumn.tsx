@@ -9,8 +9,6 @@ import {
   IconArrowUpRight,
   IconCheck,
   IconChevronLeft,
-  IconChevronMaximizeDiagonal,
-  IconChevronMinimizeDiagonal,
   IconCode,
   IconDots,
   IconDownload,
@@ -150,8 +148,6 @@ interface InspectorColumnProps {
   onBack?: () => void;
   getCommands?: () => Command[];
   onClose?: () => void;
-  expanded?: boolean;
-  onExpandedChange?: (expanded: boolean) => void;
 }
 
 export const InspectorColumn = ({
@@ -162,8 +158,6 @@ export const InspectorColumn = ({
   onBack,
   getCommands,
   onClose,
-  expanded = false,
-  onExpandedChange,
 }: InspectorColumnProps) => {
   const queryClient = useQueryClient();
   const isDir = isDirEntry(entry);
@@ -331,16 +325,14 @@ export const InspectorColumn = ({
   };
 
   const canEdit = Boolean(preview && !preview.binary && !preview.truncated);
-  const isExpanded = hasPreview && expanded;
   const mediaSrc = fileUrl(entry.path, false, entry.mtimeMs, serverId);
 
   return (
     <VCard
       kind={isMobile ? "default" : "muted"}
-      w={{ md: isExpanded ? 32 : 20, sm: "full" }}
-      isMax={isMobile}
+      w={isMobile ? "full" : undefined}
+      isMax
       min_h={0}
-      noShrink={!isMobile}
       pad="none"
       data-io-inspector=""
     >
@@ -396,23 +388,6 @@ export const InspectorColumn = ({
                 </Tooltip>
               )}
             </>
-          )}
-
-          {!isMobile && hasPreview && onExpandedChange && (
-            <Tooltip content={expanded ? "Default width" : "Expand width"}>
-              <Button
-                kind="ghost"
-                size="xs"
-                onClick={() => onExpandedChange(!expanded)}
-                ariaLabel="Toggle preview width"
-              >
-                {expanded ? (
-                  <IconChevronMinimizeDiagonal size="xs" />
-                ) : (
-                  <IconChevronMaximizeDiagonal size="xs" />
-                )}
-              </Button>
-            </Tooltip>
           )}
 
           {!editing && getCommands && (

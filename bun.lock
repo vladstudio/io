@@ -10,7 +10,7 @@
         "react": "^19.2.8",
         "react-dom": "^19.2.8",
         "react-hotkeys-hook": "^5.4.0",
-        "vui": "github:vladstudio/vui#50beeb3e5174ba44f74292745ad746e91712cdda",
+        "vui": "github:vladstudio/vui#46f6de26246210cc1595f49454ef7c692c939648",
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
@@ -113,7 +113,7 @@
 
     "@oxlint/binding-win32-x64-msvc": ["@oxlint/binding-win32-x64-msvc@1.99.0", "", { "os": "win32", "cpu": "x64" }, "sha512-HS6hOYbN2zJIM2mPND4V4Tnj+vx1FBLhdo/zZQh9+RHRvZ4WfMgVVfP4V4xF5Yj51aAs9HI3eFIjbf4ssaMfJQ=="],
 
-    "@pierre/highlights": ["@pierre/highlights@0.2.0", "", {}, "sha512-hTpcOU1EzDAP4bYtEhxmMu2jwMvtkUydRUBUpWMSHTs3dw0IaC3Ld5ansMy18L0GE3b6Vfl2OGkLK+pWWpnBmw=="],
+    "@pierre/highlights": ["@pierre/highlights@0.7.0", "", {}, "sha512-ALiK8nPxIRwgJbQonY4xNxIpakVidT9WYsYZ55JQVlI9jGGdpWB/tvllzseU1TMQTxfmJhOT2UISFz2agL2fEw=="],
 
     "@tanstack/query-core": ["@tanstack/query-core@5.109.0", "", {}, "sha512-D4HU6uqb2+PQfew0sr2nPJNrN3r10DNohrrlRoqaPXu8UznIt0VlIpfVRAlihfnmt3J0clIc/inD5qja5c2Weg=="],
 
@@ -173,6 +173,6 @@
 
     "use-sync-external-store": ["use-sync-external-store@1.7.0", "", { "peerDependencies": { "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0" } }, "sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A=="],
 
-    "vui": ["vui@github:vladstudio/vui#50beeb3", { "dependencies": { "@base-ui/react": "^1.10.0", "@pierre/highlights": "^0.2.0", "@tanstack/react-virtual": "^3.14.22", "date-fns": "^4.4.0", "dompurify": "^3.5.0", "marked": "^17.0.6", "marked-react": "^4.0.0", "react-movable": "^3.4.1", "torph": "0.2.0" }, "peerDependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" } }, "vladstudio-vui-50beeb3", "sha512-wx7dsXIm2J3/njgyxWV5/u+wAivE6iML/LcO8IMA66neZl1pbpbaeSFQ4s148C+FxJ5gY8hAL4uTvooIZbtxog=="],
+    "vui": ["vui@github:vladstudio/vui#46f6de2", { "dependencies": { "@base-ui/react": "^1.10.0", "@pierre/highlights": "^0.7.0", "@tanstack/react-virtual": "^3.15.4", "date-fns": "^4.4.0", "dompurify": "^3.5.2", "marked": "^17.0.6", "marked-react": "^4.0.0", "react-movable": "^3.4.1", "torph": "0.2.0" }, "peerDependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" } }, "vladstudio-vui-46f6de2", "sha512-VyJcI3e6urSmHyLJooDnfrAPDbLqgJlUnYncA9irebarOQUMejNeqbroadnMwN3pe0GMat3HqaIC6SmJTUxf9g=="],
   }
 }
