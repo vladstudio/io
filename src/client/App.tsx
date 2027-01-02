@@ -134,6 +134,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   const [dialogAction, setDialogAction] = useState<DialogAction | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
+  const [inspectorFull, setInspectorFull] = useState(false);
   const [serversOpen, setServersOpen] = useState(false);
   const [favoritesOpen, setFavoritesOpen] = useState(false);
   const [clipboxOpen, setClipboxOpen] = useState(false);
@@ -216,6 +217,10 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     setSelectMode(false);
   }, [mobileLeafPath]);
 
+  useEffect(() => {
+    if (isMobile || !inspectorEntry) setInspectorFull(false);
+  }, [inspectorEntry, isMobile]);
+
   const navigateToPath = useCallback(
     (targetPath: string, opts?: { replace?: boolean }) => {
       const shouldFocus = !isMobile;
@@ -281,6 +286,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   }, [clearSelectMode, navActions, selectMode]);
 
   const closeInspector = useCallback(() => navActions.setInspectFolder(null), [navActions]);
+  const toggleInspectorFull = useCallback(() => setInspectorFull((prev) => !prev), []);
   const openPalette = useCallback(() => setPaletteOpen(true), []);
   const navigateRoot = useCallback(() => navigateToPath("/"), [navigateToPath]);
 
@@ -316,10 +322,12 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   const effectiveSelectedEntries = isMobile
     ? mobileView.batchSelectedEntries
     : batchSelectedEntries;
+  const isInspectorFull = !isMobile && Boolean(inspectorEntry) && inspectorFull;
   const canSelectAllInView = Boolean(
     effectiveActiveColumn &&
     !effectiveActiveColumn.error &&
     (!isMobile || !inspectorEntry) &&
+    !isInspectorFull &&
     effectiveFilter.length === 0 &&
     effectiveActiveEntries.length > 0,
   );
@@ -362,6 +370,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       setSortDir: navActions.setSortDir,
       clearFilter: () => navActions.clearFilter(isMobile ? effectiveActiveColumn?.path : undefined),
       closeInspector,
+      toggleFull: toggleInspectorFull,
       clearSelection: isMobile
         ? () => navActions.setSelection([])
         : navActions.resetSelectionToFocused,
@@ -393,6 +402,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       selectEntry,
       serverId,
       sessionActions,
+      toggleInspectorFull,
     ],
   );
 
@@ -419,6 +429,8 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       focused: isMobile ? mobileView.focused : focused,
       selectedPaths: isMobile ? mobileView.selectedPaths : selectedPaths,
       canSelectAll,
+      inspectorFull: isInspectorFull,
+      canToggleFull: !isMobile && Boolean(inspectorEntry),
     },
     commandActions,
     paletteOpen,
@@ -503,6 +515,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         columns.length > 0 &&
         !isServerBlocked &&
         !overlayOpen &&
+        !isInspectorFull &&
         (!isMobile || !inspectorEntry) &&
         (canSelectAllInView || (!isMobile && effectiveFilter.length > 0)),
       preventDefault: true,
@@ -511,8 +524,41 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     },
   );
 
+  useHotkeys(
+    "mod+enter",
+    (ev) => {
+      if (ev.repeat) return;
+      toggleInspectorFull();
+    },
+    {
+      enabled:
+        !isMobile &&
+        columns.length > 0 &&
+        !isServerBlocked &&
+        !overlayOpen &&
+        Boolean(inspectorEntry),
+      enableOnFormTags: ["TEXTAREA"],
+      preventDefault: true,
+      ignoreEventWhen: (ev) => isInOverlay(ev) || ev.defaultPrevented,
+    },
+  );
+
+  useHotkeys(
+    "escape",
+    (ev) => {
+      if (ev.repeat) return;
+      setInspectorFull(false);
+    },
+    {
+      enabled: isInspectorFull && !isServerBlocked && !overlayOpen,
+      preventDefault: true,
+      ignoreEventWhen: (ev) => isInOverlay(ev) || ev.defaultPrevented,
+    },
+  );
+
   useTypeFilter({
-    enabled: !isMobile && !isServerBlocked && !overlayOpen && columns.length > 0,
+    enabled:
+      !isMobile && !isInspectorFull && !isServerBlocked && !overlayOpen && columns.length > 0,
     filter: navActions.getActiveFilter,
     setFilter: navActions.setFilter,
     ignoreEvent: isInOverlay,
@@ -550,7 +596,8 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       }
     },
     {
-      enabled: !isMobile && !isServerBlocked && !overlayOpen && columns.length > 0,
+      enabled:
+        !isMobile && !isInspectorFull && !isServerBlocked && !overlayOpen && columns.length > 0,
       preventDefault: (ev, { hotkey }) =>
         hotkey === "space"
           ? isSpaceContext(ev.target)
@@ -579,6 +626,8 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       entry={inspectorEntry}
       folderItemCount={inspectedFolderCount}
       isMobile={isMobile}
+      isFull={isInspectorFull}
+      onToggleFull={!isMobile ? toggleInspectorFull : undefined}
       onBack={isMobile && mobileUpTarget ? handleMobileBack : undefined}
       getCommands={getInspectorCommands}
       onClose={!isMobile && inspectFolder ? closeInspector : undefined}
@@ -788,6 +837,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
                 id: "columns",
                 defaultSize: "2fr",
                 min_w: 14,
+                show: !isInspectorFull,
                 content: (
                   <ScrollArea orientation="horizontal" fade={false} stickToRight>
                     <Group

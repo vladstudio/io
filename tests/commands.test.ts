@@ -714,4 +714,38 @@ describe("command registry", () => {
     );
     expect(blocked.byId.has("global.select-all")).toBe(false);
   });
+
+  test("exposes global.toggle-full when inspector can toggle full view", () => {
+    const { actions } = makeRecorder();
+    let toggleCalls = 0;
+    const wiredActions: CommandActions = {
+      ...actions,
+      toggleFull: () => {
+        toggleCalls += 1;
+      },
+    };
+    const col = makeDir("/src", [makeEntry("/src/a.ts")]);
+
+    const hidden = buildCommands(
+      makeState({ activeColumn: col, canToggleFull: false }),
+      wiredActions,
+    );
+    expect(hidden.byId.has("global.toggle-full")).toBe(false);
+
+    const closed = buildCommands(
+      makeState({ activeColumn: col, canToggleFull: true, inspectorFull: false }),
+      wiredActions,
+    );
+    const enterCmd = closed.byId.get("global.toggle-full");
+    expect(enterCmd?.label).toBe("Full View");
+    expect(enterCmd?.kbd).toBe(COMMAND_KBDS.toggleFull);
+    expect(closed.run("global.toggle-full")).toBe(true);
+    expect(toggleCalls).toBe(1);
+
+    const full = buildCommands(
+      makeState({ activeColumn: col, canToggleFull: true, inspectorFull: true }),
+      wiredActions,
+    );
+    expect(full.byId.get("global.toggle-full")?.label).toBe("Exit Full View");
+  });
 });

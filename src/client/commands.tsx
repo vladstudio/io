@@ -15,6 +15,8 @@ import {
   IconBoxPlus,
   IconChartActivity,
   IconCheckList,
+  IconChevronMaximizeDiagonal,
+  IconChevronMinimizeDiagonal,
   IconCircleInfo,
   IconCloudUpload,
   IconCopy,
@@ -73,6 +75,7 @@ export const COMMAND_KBDS = {
   palette: "⌘K",
   search: "⌘F",
   selectAll: "⌘A",
+  toggleFull: "⌘↵",
   toggleHidden: "⌘.",
   delete: "⌫",
   escape: "Esc",
@@ -121,6 +124,7 @@ export interface CommandActions {
   setSortDir: (dir: SortDir) => void;
   clearFilter: () => void;
   closeInspector: () => void;
+  toggleFull?: () => void;
   clearSelection: () => void;
   selectAll?: () => void;
   openFavorites: () => void;
@@ -152,6 +156,8 @@ export interface CommandState {
   focused: FsEntry | null;
   selectedPaths: readonly string[];
   canSelectAll?: boolean;
+  inspectorFull?: boolean;
+  canToggleFull?: boolean;
 }
 
 const EMPTY_GROUPS: CommandGroup[] = [];
@@ -390,6 +396,23 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       kbd: COMMAND_KBDS.escape,
       keywords: ["inspector", "close", "info"],
       run: actions.closeInspector,
+    });
+  }
+
+  if (actions.toggleFull && state.canToggleFull) {
+    commands.push({
+      id: "global.toggle-full",
+      scope: "global",
+      section: "state",
+      label: state.inspectorFull ? "Exit Full View" : "Full View",
+      icon: state.inspectorFull ? (
+        <IconChevronMinimizeDiagonal size="xs" />
+      ) : (
+        <IconChevronMaximizeDiagonal size="xs" />
+      ),
+      kbd: COMMAND_KBDS.toggleFull,
+      keywords: ["full", "expand", "maximize", "fullscreen", "preview", "zen"],
+      run: actions.toggleFull,
     });
   }
 
@@ -1014,6 +1037,8 @@ export function useCommandRegistry(
     focused,
     selectedPaths,
     canSelectAll,
+    inspectorFull,
+    canToggleFull,
   } = state;
 
   const paletteGroups = useMemo<CommandGroup[]>(() => {
@@ -1037,6 +1062,8 @@ export function useCommandRegistry(
         focused,
         selectedPaths,
         canSelectAll,
+        inspectorFull,
+        canToggleFull,
       },
       actions,
     ).groups;
@@ -1047,12 +1074,14 @@ export function useCommandRegistry(
     activitiesCount,
     batchSelectedEntries,
     canSelectAll,
+    canToggleFull,
     clipbox,
     favorites,
     favoritePaths,
     filter,
     focused,
     inspectFolder,
+    inspectorFull,
     nextColumnPath,
     paletteOpen,
     selectedPaths,

@@ -9,12 +9,15 @@ import {
   IconArrowUpRight,
   IconCheck,
   IconChevronLeft,
+  IconChevronMaximizeDiagonal,
+  IconChevronMinimizeDiagonal,
   IconCode,
   IconDots,
   IconDownload,
   IconEye,
   IconPencil,
   IconX,
+  Kbd,
   Line,
   Markdown,
   Menu,
@@ -40,7 +43,7 @@ import {
   type FsEntry,
   type TextPreviewResponse,
 } from "../../shared/types";
-import { renderCommandMenuItems, type Command } from "../commands";
+import { COMMAND_KBDS, renderCommandMenuItems, type Command } from "../commands";
 import { EntryIcon, getPreviewKind } from "../fileIcon";
 import { ApiError, fetchJson } from "../hooks/useActivities";
 import { patchCachedEntry, queryKeys, textQuery as textQueryOptions } from "../query";
@@ -145,6 +148,8 @@ interface InspectorColumnProps {
   entry: FsEntry;
   folderItemCount?: number;
   isMobile?: boolean;
+  isFull?: boolean;
+  onToggleFull?: () => void;
   onBack?: () => void;
   getCommands?: () => Command[];
   onClose?: () => void;
@@ -155,6 +160,8 @@ export const InspectorColumn = ({
   entry,
   folderItemCount,
   isMobile = false,
+  isFull = false,
+  onToggleFull,
   onBack,
   getCommands,
   onClose,
@@ -329,7 +336,7 @@ export const InspectorColumn = ({
 
   return (
     <VCard
-      kind={isMobile ? "default" : "muted"}
+      kind={isMobile || isFull ? "default" : "muted"}
       w={isMobile ? "full" : undefined}
       isMax
       min_h={0}
@@ -355,6 +362,30 @@ export const InspectorColumn = ({
         </Group>
 
         <Group gap="xs" align="center" noShrink>
+          {!isMobile && onToggleFull && (
+            <Tooltip
+              content={
+                <>
+                  {isFull ? "Exit full view" : "Full view"} <Kbd>{COMMAND_KBDS.toggleFull}</Kbd>
+                </>
+              }
+            >
+              <Button
+                kind={isFull ? "default" : "ghost"}
+                size="xs"
+                onClick={onToggleFull}
+                ariaLabel={isFull ? "Exit full view" : "Full view"}
+                aria-pressed={isFull}
+              >
+                {isFull ? (
+                  <IconChevronMinimizeDiagonal size="xs" />
+                ) : (
+                  <IconChevronMaximizeDiagonal size="xs" />
+                )}
+              </Button>
+            </Tooltip>
+          )}
+
           {editing ? (
             <>
               <Button kind="ghost" size="xs" onClick={requestCancelEdit} disabled={saving}>
