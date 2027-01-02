@@ -830,7 +830,8 @@ export function createNavigationController(deps: {
     }
   };
 
-  const updateEntry = (updated: FsEntry) => {
+  const updateEntry = (updated: FsEntry, targetServerId = deps.getServerId()) => {
+    if (deps.getSessionSignal().aborted || deps.getServerId() !== targetServerId) return;
     patchPreviewEntry(updated);
     store.set((s) => {
       const columns = patchEntryInColumns(s.columns, updated);
@@ -908,7 +909,7 @@ export function createNavigationController(deps: {
         const target = outcome.refreshInspectPath;
         try {
           const entry = await fetchStat(serverId, target, req.signal);
-          if (!req.signal.aborted && deps.getServerId() === serverId) updateEntry(entry);
+          if (!req.signal.aborted && deps.getServerId() === serverId) updateEntry(entry, serverId);
         } catch (err) {
           if (err instanceof ApiError && err.status === 404 && !req.signal.aborted) {
             store.set((s) =>

@@ -148,7 +148,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     if (activities.length === 0 && activitiesOpen) setActivitiesOpen(false);
   }, [activities.length, activitiesOpen]);
 
-  const [inspectorScrollTick, setInspectorScrollTick] = useState(0);
+  const [inspectorExpanded, setInspectorExpanded] = useState(false);
   const trackRef = useRef<HTMLDivElement>(null);
   const hasScrolledRef = useRef(false);
   const pendingFocusPathRef = useRef<string | null>(null);
@@ -193,7 +193,11 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     setSelectMode(false);
   }, [mobileLeafPath]);
 
-  const columnKey = `${columns.length}:${focused?.path ?? ""}:${inspectorEntry?.path ?? ""}:${inspectorScrollTick}`;
+  useEffect(() => {
+    if (!inspectorEntry && inspectorExpanded) setInspectorExpanded(false);
+  }, [inspectorEntry, inspectorExpanded]);
+
+  const columnKey = `${columns.length}:${focused?.path ?? ""}:${inspectorEntry?.path ?? ""}:${inspectorExpanded}`;
 
   useEffect(() => {
     if (isMobile || !columns.length) return;
@@ -511,6 +515,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
 
   const inspectorNode = inspectorEntry ? (
     <InspectorColumn
+      key={`${serverId}:${inspectorEntry.path}`}
       serverId={serverId}
       entry={inspectorEntry}
       folderItemCount={inspectedFolderCount}
@@ -518,7 +523,8 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       onBack={isMobile && mobileUpTarget ? handleMobileBack : undefined}
       getCommands={getInspectorCommands}
       onClose={!isMobile && inspectFolder ? closeInspector : undefined}
-      onExpandedChange={!isMobile ? () => setInspectorScrollTick((n) => n + 1) : undefined}
+      expanded={inspectorExpanded}
+      onExpandedChange={!isMobile ? setInspectorExpanded : undefined}
       onEntryUpdated={navActions.updateEntry}
     />
   ) : null;

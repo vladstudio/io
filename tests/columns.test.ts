@@ -535,6 +535,11 @@ describe("unified workspace controller", () => {
         patchedApp,
       );
 
+      // Stale entry updates from another server are ignored
+      ctrl.actions.updateEntry(makeEntry("/srv/app", { kind: "dir", mtimeMs: 1 }), "local");
+      expect(ctrl.nav.store.get().focused).toBe(patchedApp);
+      expect(ctrl.nav.store.get().inspectFolder).toBe(patchedApp);
+
       // Remote WS close marks wsConnected false and refreshes server status
       nasStatus = { ...nasStatus, status: "error", error: "tunnel lost" };
       nasSocket.close();

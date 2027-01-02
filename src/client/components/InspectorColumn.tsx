@@ -43,7 +43,7 @@ import {
 } from "../../shared/types";
 import { renderCommandMenuItems, type Command } from "../commands";
 import { EntryIcon, getPreviewKind } from "../fileIcon";
-import { ApiError, fetchJson } from "../hooks/useActivities";
+import { ApiError, fetchJson, isAbortError } from "../hooks/useActivities";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -148,8 +148,9 @@ interface InspectorColumnProps {
   onBack?: () => void;
   getCommands?: () => Command[];
   onClose?: () => void;
+  expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
-  onEntryUpdated: (entry: FsEntry) => void;
+  onEntryUpdated: (entry: FsEntry, serverId: string) => void;
 }
 
 export const InspectorColumn = ({
@@ -160,6 +161,7 @@ export const InspectorColumn = ({
   onBack,
   getCommands,
   onClose,
+  expanded = false,
   onExpandedChange,
   onEntryUpdated,
 }: InspectorColumnProps) => {
@@ -169,7 +171,6 @@ export const InspectorColumn = ({
   const previewKind = getPreviewKind(entry.name);
   const isTextPreview = hasPreview && (previewKind === "text" || previewKind === "markdown");
 
-  const [expanded, setExpanded] = useState(false);
   const [rawMarkdown, setRawMarkdown] = useState(false);
   const [preview, setPreview] = useState<TextPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -182,13 +183,11 @@ export const InspectorColumn = ({
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
 
-  const editStateRef = useRef({ path: entry.path, editing });
-  editStateRef.current = { path: entry.path, editing };
-  const lastPathRef = useRef(entry.path);
-  const seqRef = useRef(0);
-  const saveSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
   const savingRef = useRef(false);
-  const loadedKeyRef = useRef<{ path: string; mtimeMs: number; reloadTick: number } | null>(null);
+  const loadedRef = useRef<{ mtimeMs: number; reloadTick: number } | null>(null);
   const previewWrapRef = useRef<HTMLDivElement>(null);
   const editorWrapRef = useRef<HTMLDivElement>(null);
   const scrollRatioRef = useRef(0);
@@ -196,78 +195,59 @@ export const InspectorColumn = ({
 
   const isDirty = Boolean(editing && preview && draft !== preview.content);
 
-  // Fetch text preview lazily on selection, disk mtime change, or canceled conflict
   useEffect(() => {
-    const pathChanged = lastPathRef.current !== entry.path;
-    if (pathChanged) {
-      lastPathRef.current = entry.path;
-      savingRef.current = false;
-      pendingBackRef.current = false;
-      loadedKeyRef.current = null;
-      setSaving(false);
-      setEditing(false);
-      setExternalConflict(false);
-      setConfirmDiscardOpen(false);
-      setRawMarkdown(false);
-      setPreview(null);
-      setPreviewError(null);
-      scrollRatioRef.current = 0;
-    }
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
+  // Fetch text preview lazily on mount, disk mtime change, or canceled conflict
+  useEffect(() => {
     if (!isTextPreview) {
-      loadedKeyRef.current = null;
+      loadedRef.current = null;
       setPreview(null);
       setPreviewLoading(false);
       setPreviewError(null);
       return;
     }
 
-    if (!pathChanged && editStateRef.current.editing) {
+    if (editingRef.current) {
       if (
         !savingRef.current &&
-        loadedKeyRef.current?.path === entry.path &&
-        entry.mtimeMs !== loadedKeyRef.current.mtimeMs
+        loadedRef.current !== null &&
+        entry.mtimeMs !== loadedRef.current.mtimeMs
       ) {
         setExternalConflict(true);
       }
       return;
     }
 
-    const loaded = loadedKeyRef.current;
-    if (
-      loaded &&
-      loaded.path === entry.path &&
-      loaded.mtimeMs === entry.mtimeMs &&
-      loaded.reloadTick === reloadTick
-    ) {
+    const loaded = loadedRef.current;
+    if (loaded && loaded.mtimeMs === entry.mtimeMs && loaded.reloadTick === reloadTick) {
       return;
     }
 
-    const seq = ++seqRef.current;
     const ac = new AbortController();
     setPreviewLoading(true);
     setPreviewError(null);
 
     fetchJson<TextPreviewResponse>(
       apiUrl(`/api/text?${new URLSearchParams({ path: entry.path })}`, serverId),
-      {
-        signal: ac.signal,
-      },
+      { signal: ac.signal },
     )
       .then((data) => {
-        if (seq !== seqRef.current) return;
-        loadedKeyRef.current = { path: entry.path, mtimeMs: data.mtimeMs, reloadTick };
+        if (ac.signal.aborted) return;
+        loadedRef.current = { mtimeMs: data.mtimeMs, reloadTick };
         setPreview(data);
         setExternalConflict(false);
       })
       .catch((err) => {
-        if (seq !== seqRef.current || (err instanceof DOMException && err.name === "AbortError")) {
-          return;
-        }
+        if (ac.signal.aborted || isAbortError(err)) return;
         setPreviewError(err instanceof Error ? err.message : "Failed to load file");
       })
       .finally(() => {
-        if (seq === seqRef.current) setPreviewLoading(false);
+        if (!ac.signal.aborted) setPreviewLoading(false);
       });
 
     return () => ac.abort();
@@ -344,7 +324,6 @@ export const InspectorColumn = ({
 
   const saveEdit = async () => {
     if (!preview || savingRef.current) return;
-    const saveSeq = ++saveSeqRef.current;
     const targetPath = entry.path;
     const targetName = entry.name;
     const savedDraft = draft;
@@ -361,8 +340,8 @@ export const InspectorColumn = ({
           expectedMtimeMs: externalConflict ? undefined : preview.mtimeMs,
         }),
       });
-      if (editStateRef.current.path === targetPath) {
-        loadedKeyRef.current = { path: updated.path, mtimeMs: updated.mtimeMs, reloadTick };
+      if (mountedRef.current) {
+        loadedRef.current = { mtimeMs: updated.mtimeMs, reloadTick };
         setPreview({
           path: updated.path,
           content: savedDraft,
@@ -377,19 +356,15 @@ export const InspectorColumn = ({
           restoreScrollRatio(previewWrapRef.current?.querySelector(".scroll-area-viewport"));
         });
       }
-      onEntryUpdated(updated);
+      onEntryUpdated(updated, serverId);
       toast(`Saved ${targetName}`);
     } catch (err) {
-      if (
-        err instanceof ApiError &&
-        err.status === 409 &&
-        editStateRef.current.path === targetPath
-      ) {
+      if (err instanceof ApiError && err.status === 409 && mountedRef.current) {
         setExternalConflict(true);
       }
       toast.error(err instanceof Error ? err.message : "Failed to save file");
     } finally {
-      if (saveSeq === saveSeqRef.current) {
+      if (mountedRef.current) {
         savingRef.current = false;
         setSaving(false);
       }
@@ -464,16 +439,12 @@ export const InspectorColumn = ({
             </>
           )}
 
-          {!isMobile && hasPreview && (
+          {!isMobile && hasPreview && onExpandedChange && (
             <Tooltip content={expanded ? "Default width" : "Expand width"}>
               <Button
                 kind="ghost"
                 size="xs"
-                onClick={() => {
-                  const next = !expanded;
-                  setExpanded(next);
-                  onExpandedChange?.(next);
-                }}
+                onClick={() => onExpandedChange(!expanded)}
                 ariaLabel="Toggle preview width"
               >
                 {expanded ? (
