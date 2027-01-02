@@ -39,6 +39,16 @@ export interface ServersResponse {
   configError?: string;
 }
 
+export interface HealthResponse {
+  ok: true;
+  bootId: string;
+}
+
+export interface RestartResponse {
+  ok: true;
+  bootId: string;
+}
+
 export interface FsEntry {
   name: string;
   path: string;

@@ -468,6 +468,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       clearClipbox: clipboxActions.clearClipbox,
       switchServer: (id) => void sessionActions.switchServer(id),
       reconnectServer: () => void sessionActions.reconnectServer(),
+      restart: () => void sessionActions.restartServer(),
       downloadArchive: (paths) => void fileOps.downloadArchive(paths),
     }),
     [

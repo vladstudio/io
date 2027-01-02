@@ -6,6 +6,8 @@ import {
   apiUrl,
   type FavoriteEntry,
   type FavoritesResponse,
+  type HealthResponse,
+  type RestartResponse,
   type ServerInfo,
   type ServerWsMessage,
   type ServersResponse,
@@ -77,6 +79,7 @@ export function createServerSession(deps: ServerSessionDeps) {
   let wsCleanup: (() => void) | null = null;
   let lastSentDirs: string[] | null = null;
   let prevConnected = new Set<string>();
+  let restartingServer = false;
 
   const getServerId = () => store.get().serverId;
   const getSessionSignal = () => sessionAc.signal;
@@ -444,6 +447,119 @@ export function createServerSession(deps: ServerSessionDeps) {
     await startConnection(targetPath, { replaceUrl: true, clearFilter: !activePath });
   };
 
+  const sleep = (ms: number, signal: AbortSignal) =>
+    new Promise<boolean>((resolve) => {
+      if (signal.aborted) return resolve(false);
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(true);
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+  const probeHealth = async (
+    targetServerId: string,
+    signal: AbortSignal,
+  ): Promise<{ ok: true; bootId?: string } | { ok: false; status?: number }> => {
+    const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(2000)]);
+    try {
+      const res = await fetch(apiUrl("/api/health", targetServerId), {
+        cache: "no-store",
+        signal: reqSignal,
+      });
+      if (!res.ok) return { ok: false, status: res.status };
+      const data = (await res.json().catch(() => null)) as Partial<HealthResponse> | null;
+      if (data?.ok === true) return { ok: true, bootId: data.bootId };
+      return { ok: false, status: res.status };
+    } catch {
+      return { ok: false };
+    }
+  };
+
+  const restartServer = async ({
+    pollMs = 250,
+    timeoutMs = 20_000,
+  }: { pollMs?: number; timeoutMs?: number } = {}) => {
+    if (restartingServer) return;
+    const targetServerId = getServerId();
+    const isLocal = targetServerId === LOCAL_SERVER_ID;
+    const label = isLocal ? "IO" : (getServer(targetServerId)?.name ?? targetServerId);
+    const signal = isLocal ? mountedAc.signal : sessionAc.signal;
+
+    restartingServer = true;
+    toast(`Restarting ${label}...`);
+
+    try {
+      const res = await fetchJson<RestartResponse>(apiUrl("/api/restart", targetServerId), {
+        method: "POST",
+        signal,
+      });
+      const oldBootId = res.bootId;
+      const deadline = Date.now() + timeoutMs;
+      let sawDown = false;
+
+      if (!(await sleep(pollMs, signal))) return;
+
+      while (Date.now() < deadline && !signal.aborted) {
+        if (!isLocal && getServerId() !== targetServerId) return;
+
+        const health = await probeHealth(targetServerId, signal);
+        if (signal.aborted) return;
+
+        if (health.ok) {
+          const restarted = oldBootId
+            ? Boolean(health.bootId && health.bootId !== oldBootId)
+            : sawDown;
+          if (restarted) {
+            if (isLocal) {
+              window.location.reload();
+              return;
+            }
+            const curSrv = getServer(targetServerId);
+            if (curSrv && curSrv.status !== "connected") {
+              await connectRemoteServer(curSrv, false);
+            }
+            if (signal.aborted || getServerId() !== targetServerId) return;
+            const activePath = deps.getActivePath();
+            const targetPath =
+              activePath ||
+              pendingTargetPath ||
+              readUrlLocation().path ||
+              defaultPathFor(targetServerId);
+            await startConnection(targetPath, { replaceUrl: true, clearFilter: false });
+            toast(`Restarted ${label}`);
+            return;
+          }
+        } else {
+          sawDown = true;
+          if (!isLocal && health.status === 502) {
+            const curSrv = getServer(targetServerId);
+            if (curSrv) {
+              const ok = await connectRemoteServer(curSrv, false);
+              if (signal.aborted || getServerId() !== targetServerId) return;
+              if (ok) continue;
+            }
+          }
+        }
+
+        if (!(await sleep(pollMs, signal))) return;
+      }
+
+      if (!signal.aborted) {
+        toast.error(`Timed out waiting for ${label} to restart`);
+      }
+    } catch (err) {
+      if (isAbortError(err) || signal.aborted) return;
+      toast.error(err instanceof Error ? err.message : `Failed to restart ${label}`);
+    } finally {
+      restartingServer = false;
+    }
+  };
+
   const switchServer = async (nextServerId: string, targetPath?: string) => {
     if (nextServerId === getServerId()) {
       const active = getServer(nextServerId);
@@ -533,6 +649,7 @@ export function createServerSession(deps: ServerSessionDeps) {
       refreshServers,
       switchServer,
       reconnectServer,
+      restartServer,
     },
     favoriteActions: {
       refreshFavorites,

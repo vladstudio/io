@@ -631,6 +631,7 @@ describe("command registry", () => {
       reconnectServer: () => {
         reconnects += 1;
       },
+      restart: () => calls.push(["restart"]),
     };
 
     const cmds = buildCommands(
@@ -646,6 +647,7 @@ describe("command registry", () => {
 
     expect(cmds.run("selected.download")).toBe(true);
     expect(cmds.run("global.reconnect-server")).toBe(true);
+    expect(cmds.run("global.restart")).toBe(true);
     expect(cmds.run("global.switch-server:local")).toBe(true);
     expect(cmds.byId.has("global.switch-server:prod")).toBe(false);
     expect(reconnects).toBe(1);
@@ -660,6 +662,7 @@ describe("command registry", () => {
     void inspectorCmds.find((c) => c.id === "selected.download")?.run();
     expect(calls).toEqual([
       ["download", "/api/s/prod/file?path=%2Fsrv%2Fdata.txt&download=1"],
+      ["restart"],
       ["download", "/api/s/prod/file?path=%2Fsrv%2Fdata.txt&download=1"],
     ]);
 
@@ -778,5 +781,65 @@ describe("command registry", () => {
       wiredActions,
     );
     expect(full.byId.get("global.toggle-full")?.label).toBe("Exit Full View");
+  });
+
+  test("shows Copy Content right after Copy Path for single text and image files only", () => {
+    const { actions } = makeRecorder();
+    const copied: [string, string, string][] = [];
+    const wiredActions: CommandActions = {
+      ...actions,
+      copyContent: (entry, kind, serverId) => {
+        copied.push([entry.path, kind, serverId]);
+      },
+    };
+    const md = makeEntry("/src/dupes.md", { mime: "text/markdown" });
+    const png = makeEntry("/src/shot.png", { mime: "image/png" });
+    const zip = makeEntry("/src/archive.zip", { mime: "application/zip" });
+    const dir = makeEntry("/src/sub", { kind: "dir" });
+    const col = makeDir("/src", [dir, md, png, zip]);
+    const opts = {
+      serverId: "hp",
+      favoritePaths: new Set<string>(),
+      clipbox: [],
+    };
+
+    const mdCmds = createSelectedCommands([md], 1, opts, wiredActions);
+    const copyPathIdx = mdCmds.findIndex((c) => c.id === "selected.copy-path");
+    const copyContentIdx = mdCmds.findIndex((c) => c.id === "selected.copy-content");
+    expect(copyContentIdx).toBe(copyPathIdx + 1);
+    expect(mdCmds[copyContentIdx]?.label).toBe("Copy Content");
+    expect(mdCmds[copyContentIdx]?.immediate).toBe(true);
+    void mdCmds[copyContentIdx]?.run();
+
+    const pngCmds = createSelectedCommands([png], 1, opts, wiredActions);
+    const pngCopyCmd = pngCmds.find((c) => c.id === "selected.copy-content");
+    expect(pngCopyCmd?.label).toBe("Copy Content");
+    void pngCopyCmd?.run();
+
+    expect(copied).toEqual([
+      ["/src/dupes.md", "text", "hp"],
+      ["/src/shot.png", "image", "hp"],
+    ]);
+
+    // Inspector menu also includes Copy Content for applicable files
+    const inspectorCmds = createInspectorCommands(md, [makeDir("/", []), col], opts, wiredActions);
+    expect(inspectorCmds.some((c) => c.id === "selected.copy-content")).toBe(true);
+
+    // Omitted for non-applicable files, folders, and multi-select batches
+    expect(
+      createSelectedCommands([zip], 1, opts, wiredActions).some(
+        (c) => c.id === "selected.copy-content",
+      ),
+    ).toBe(false);
+    expect(
+      createSelectedCommands([dir], 1, opts, wiredActions).some(
+        (c) => c.id === "selected.copy-content",
+      ),
+    ).toBe(false);
+    expect(
+      createSelectedCommands([md, png], 1, opts, wiredActions).some(
+        (c) => c.id === "selected.copy-content",
+      ),
+    ).toBe(false);
   });
 });

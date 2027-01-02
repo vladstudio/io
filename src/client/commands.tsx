@@ -18,6 +18,7 @@ import {
   IconChevronMaximizeDiagonal,
   IconChevronMinimizeDiagonal,
   IconCircleInfo,
+  IconClipboardContent,
   IconCloudUpload,
   IconCopy,
   IconDownload,
@@ -32,6 +33,7 @@ import {
   IconFolderPlus,
   IconLaptop,
   IconPencil,
+  IconPowerOff,
   IconRefresh,
   IconSearchContent,
   IconServer,
@@ -67,6 +69,7 @@ import {
 } from "../shared/types";
 import { canCopyClipboxTo, canMoveClipboxTo, clipboxPathsForServer } from "./clipbox";
 import type { DialogAction } from "./components/ActionDialogs";
+import { copyEntryContent, getCopyContentKind, type CopyContentKind } from "./copyContent";
 import { EntryIcon } from "./fileIcon";
 import { triggerDownload } from "./hooks/useActivities";
 import type { SelectMode } from "./store";
@@ -161,7 +164,13 @@ export interface CommandActions {
   clearClipbox: () => void;
   switchServer?: (id: string) => void;
   reconnectServer?: () => void;
+  restart?: () => void;
   copy?: (text: string, label: string) => void;
+  copyContent?: (
+    entry: FsEntry,
+    kind: CopyContentKind,
+    serverId: string,
+  ) => void | Promise<unknown>;
   download?: (url: string) => void;
   downloadArchive: (paths: string[]) => void;
 }
@@ -651,6 +660,18 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
     }
   }
 
+  if (actions.restart) {
+    commands.push({
+      id: "global.restart",
+      scope: "global",
+      section: "server",
+      label: "Restart IO",
+      icon: <IconPowerOff size="xs" />,
+      keywords: ["restart", "reboot", "reload", "server", "io"],
+      run: actions.restart,
+    });
+  }
+
   return commands;
 }
 
@@ -682,6 +703,7 @@ function createEntryCommands(
   } = opts;
   const clipboxPaths = clipboxPathsForServer(clipbox, serverId);
   const copy = actions.copy ?? copyToClipboard;
+  const copyContent = actions.copyContent ?? copyEntryContent;
   const download = actions.download ?? triggerDownload;
   const targetEntries = [...entries];
   const entry = targetEntries.length === 1 ? targetEntries[0]! : undefined;
@@ -846,6 +868,21 @@ function createEntryCommands(
     keywords: ["clipboard", "location"],
     run: () => copy(targetEntries.map((e) => e.path).join("\n"), isBatch ? "paths" : "path"),
   });
+
+  const copyContentKind = !isBatch && entry ? getCopyContentKind(entry) : null;
+  if (entry && copyContentKind) {
+    commands.push({
+      id: `${scope}.copy-content`,
+      scope,
+      section: "edit",
+      label: "Copy Content",
+      icon: <IconClipboardContent size="xs" />,
+      hint,
+      immediate: true,
+      keywords: ["clipboard", "content", "copy", copyContentKind === "image" ? "image" : "text"],
+      run: () => copyContent(entry, copyContentKind, serverId),
+    });
+  }
 
   if (!isBatch && entry && isDir && !entry.broken) {
     commands.push(

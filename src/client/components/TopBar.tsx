@@ -5,6 +5,7 @@ import {
   Group,
   IconCommand,
   IconDots,
+  IconPowerOff,
   IconRefresh,
   Kbd,
   Menu,
@@ -123,15 +124,6 @@ export const TopBar = ({
           </Button>
         }
       >
-        <MenuItem kbd={COMMAND_KBDS.refresh} onClick={() => runCommand("global.refresh")}>
-          <IconRefresh size="xs" />
-          Refresh
-        </MenuItem>
-
-        <VGroup noShrink pad={["sm", "none"]}>
-          <MenuSeparator />
-        </VGroup>
-
         <MenuRadioGroup value={sortBy} onValueChange={(v) => runCommand(`global.sort-${v}`)}>
           <VGroup>
             <MenuRadioItem value="name" kbd={COMMAND_KBDS.sortName}>
@@ -165,6 +157,19 @@ export const TopBar = ({
         >
           Show dotfiles
         </MenuCheckboxItem>
+
+        <VGroup noShrink pad={["sm", "none"]}>
+          <MenuSeparator />
+        </VGroup>
+
+        <MenuItem kbd={COMMAND_KBDS.refresh} onClick={() => runCommand("global.refresh")}>
+          <IconRefresh size="xs" />
+          Refresh
+        </MenuItem>
+        <MenuItem onClick={() => runCommand("global.restart")}>
+          <IconPowerOff size="xs" />
+          Restart IO
+        </MenuItem>
       </Menu>
     </Group>
   </Group>

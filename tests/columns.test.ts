@@ -290,6 +290,7 @@ function setupControllerHarness(initialHref: string) {
   const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
 
   let href = initialHref;
+  let reloads = 0;
   const listeners = new Map<string, Set<EventListener>>();
   const pushHistory: string[] = [];
   const storageMap = new Map<string, string>();
@@ -311,7 +312,15 @@ function setupControllerHarness(initialHref: string) {
   const fakeWindow = {
     get location() {
       const u = new URL(href);
-      return { pathname: u.pathname, search: u.search, protocol: u.protocol, host: u.host };
+      return {
+        pathname: u.pathname,
+        search: u.search,
+        protocol: u.protocol,
+        host: u.host,
+        reload: () => {
+          reloads += 1;
+        },
+      };
     },
     history: historyObj,
     addEventListener(type: string, fn: EventListener) {
@@ -395,6 +404,7 @@ function setupControllerHarness(initialHref: string) {
     setHref: (next: string) => {
       href = next;
     },
+    getReloads: () => reloads,
     pushHistory,
     storageMap,
     sockets,
@@ -1034,6 +1044,105 @@ describe("unified workspace controller", () => {
       ctrl.actions.resetSelectionToFocused();
       expect(ctrl.actions.moveFocus("last", false)).toBe("/home/f.txt");
       expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/f.txt"]);
+    } finally {
+      unmount();
+      harness.cleanup();
+    }
+  });
+
+  test("restartServer waits for a new bootId on local, recovers 502 on remote, and aborts on server switch", async () => {
+    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome");
+    const servers: ServerInfo[] = [
+      { id: "local", name: "Local", kind: "local", status: "connected" },
+      { id: "hp", name: "HP", kind: "ssh", status: "disconnected", ssh: "hp", defaultPath: "/srv" },
+    ];
+    const counts = {
+      localRestart: 0,
+      localHealth: 0,
+      hpRestart: 0,
+      hpHealth: 0,
+      hpConnect: 0,
+      hpColumns: 0,
+    };
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/servers") return Promise.resolve(Response.json({ servers }));
+      if (url === "/api/favorites" || url === "/api/s/hp/favorites") {
+        return Promise.resolve(Response.json({ favorites: [] }));
+      }
+      if (url.startsWith("/api/columns?")) {
+        return Promise.resolve(Response.json(columnsPayload("/home")));
+      }
+      if (url.startsWith("/api/s/hp/columns?")) {
+        counts.hpColumns += 1;
+        return Promise.resolve(Response.json(columnsPayload("/srv")));
+      }
+      if (url === "/api/restart" && method === "POST") {
+        counts.localRestart += 1;
+        return Promise.resolve(Response.json({ ok: true, bootId: "boot-1" }, { status: 202 }));
+      }
+      if (url === "/api/health") {
+        counts.localHealth += 1;
+        // First poll sees old bootId, second sees server down, third sees new bootId
+        if (counts.localHealth === 1) {
+          return Promise.resolve(Response.json({ ok: true, bootId: "boot-1" }));
+        }
+        if (counts.localHealth === 2) return Promise.reject(new TypeError("Connection refused"));
+        return Promise.resolve(Response.json({ ok: true, bootId: "boot-2" }));
+      }
+      if (url === "/api/servers/hp/connect" && method === "POST") {
+        counts.hpConnect += 1;
+        servers[1] = { ...servers[1]!, status: "connected" };
+        return Promise.resolve(Response.json({ server: servers[1] }));
+      }
+      if (url === "/api/s/hp/restart" && method === "POST") {
+        counts.hpRestart += 1;
+        return Promise.resolve(Response.json({ ok: true, bootId: "hp-1" }, { status: 202 }));
+      }
+      if (url === "/api/s/hp/health") {
+        counts.hpHealth += 1;
+        // First poll hits 502 (tunnel dropped mid-restart); after reconnect, returns new bootId
+        if (counts.hpHealth === 1) {
+          return Promise.resolve(Response.json({ error: "Lost connection" }, { status: 502 }));
+        }
+        return Promise.resolve(Response.json({ ok: true, bootId: "hp-2" }));
+      }
+      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
+    }) as typeof fetch;
+
+    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
+    const unmount = ctrl.mount();
+    try {
+      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/home");
+
+      // Overlapping local restart calls coalesce; reload runs only after bootId changes
+      await Promise.all([
+        ctrl.actions.restartServer({ pollMs: 5, timeoutMs: 1000 }),
+        ctrl.actions.restartServer({ pollMs: 5, timeoutMs: 1000 }),
+      ]);
+      expect(counts.localRestart).toBe(1);
+      expect(counts.localHealth).toBe(3);
+      expect(harness.getReloads()).toBe(1);
+
+      // Remote restart recovers from 502 by reconnecting and refreshing columns without reloading page
+      await ctrl.actions.switchServer("hp");
+      const colsBefore = counts.hpColumns;
+      await ctrl.actions.restartServer({ pollMs: 5, timeoutMs: 1000 });
+      expect(counts.hpRestart).toBe(1);
+      expect(counts.hpConnect).toBe(2);
+      expect(counts.hpColumns).toBeGreaterThan(colsBefore);
+      expect(harness.getReloads()).toBe(1);
+
+      // Switching away mid-remote-restart aborts polling cleanly without refreshing the old server
+      counts.hpHealth = 0;
+      const colsAfter = counts.hpColumns;
+      const pending = ctrl.actions.restartServer({ pollMs: 25, timeoutMs: 1000 });
+      await ctrl.actions.switchServer("local");
+      await pending;
+      expect(ctrl.session.store.get().serverId).toBe("local");
+      expect(counts.hpColumns).toBe(colsAfter);
     } finally {
       unmount();
       harness.cleanup();

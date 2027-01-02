@@ -41,6 +41,7 @@ import {
   type ProxySocketHandlers,
   type RemoteManagerOptions,
 } from "./remotes";
+import { restartServerProcess } from "./restart";
 import { transferEntries } from "./transfer";
 import { DirWatchManager } from "./watch";
 
@@ -220,6 +221,8 @@ export interface ServerOptions {
   maxRequestBodySize?: number;
   pageRoutes?: Record<string, AssetRoute>;
   remotes?: RemoteManagerOptions;
+  onRestart?: () => void;
+  restartDelayMs?: number;
 }
 
 const DEFAULT_MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024;
@@ -253,6 +256,10 @@ export function createIoServer(options: ServerOptions = {}) {
   const config = new IoConfigStore(options.configPath);
   const remotes = new RemoteServerManager(config, options.remotes);
   const archives = new PreparedArchiveStore();
+  const bootId = crypto.randomUUID();
+  const restartDelayMs = options.restartDelayMs ?? 50;
+  let restarting = false;
+  let restartTimer: ReturnType<typeof setTimeout> | undefined;
   const publicRoutes = loadPublicRoutes();
   const routes: PageRoutes = {
     ...publicRoutes,
@@ -281,7 +288,21 @@ export function createIoServer(options: ServerOptions = {}) {
     }
 
     if (req.method === "GET" && path === "/api/health") {
-      return json(req, { ok: true });
+      return json(req, { ok: true, bootId });
+    }
+
+    if (req.method === "POST" && path === "/api/restart") {
+      if (!options.onRestart) {
+        return json(req, { error: "Restart is not supported in this mode" }, 501);
+      }
+      if (!restarting) {
+        restarting = true;
+        restartTimer = setTimeout(() => {
+          restartTimer = undefined;
+          options.onRestart?.();
+        }, restartDelayMs);
+      }
+      return json(req, { ok: true, bootId }, 202);
     }
 
     if (req.method === "GET" && path === "/api/favorites") {
@@ -634,6 +655,10 @@ export function createIoServer(options: ServerOptions = {}) {
     config,
     remotes,
     stop(closeActiveConnections = true) {
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = undefined;
+      }
       remotes.stopAll();
       archives.clearAll();
       watcher.closeAll();
@@ -648,7 +673,13 @@ if (import.meta.main) {
     process.execArgv.includes("--hot") ||
     Bun.argv.includes("--dev");
   const pageRoutes = isDev ? undefined : await bundlePage();
-  const { server, stop } = createIoServer({ development: isDev, pageRoutes });
+  let stopServer: (closeActiveConnections?: boolean) => void = () => {};
+  const { server, stop } = createIoServer({
+    development: isDev,
+    pageRoutes,
+    onRestart: () => restartServerProcess(stopServer),
+  });
+  stopServer = stop;
   const { host, bind } = resolveHostConfig();
   const url = pageUrlFor({ host, port: server.port ?? 10101 });
   console.log(

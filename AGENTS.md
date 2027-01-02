@@ -17,11 +17,16 @@ Keyboard-friendly Miller-columns file manager for the browser built with Bun, Re
 
 ## Local Service
 
-After every change, restart the local `io` user systemd service so it rebuilds the production client bundle and picks up server/client updates:
+After every change, restart the local `io` service so it rebuilds the production client bundle and picks up server/client updates:
 
-```bash
-systemctl --user restart io.service
-```
+- **Linux (systemd):**
+  ```bash
+  systemctl --user restart io.service
+  ```
+- **macOS (launchd):**
+  ```bash
+  launchctl kickstart -k gui/$(id -u)/studio.vlad.io
+  ```
 
 ## UI Conventions
 
