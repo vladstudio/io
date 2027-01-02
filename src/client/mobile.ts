@@ -7,7 +7,7 @@ import {
   type FsEntry,
 } from "../shared/types";
 import { getColumnFilter, type ColumnFilters } from "./hooks/columnFilters";
-import { getSearchPrefixEnd } from "./hooks/useNavigation";
+import { getSearchPrefixEnd } from "./hooks/columnFilters";
 
 export type MobileUpTarget =
   | { kind: "close-inspect-folder" }
@@ -161,36 +161,31 @@ export function canPopHistoryTo(
   currentHref?: string,
   targetServerId = LOCAL_SERVER_ID,
 ): boolean {
-  if (
+  const statePrevHref =
     historyState &&
     typeof historyState === "object" &&
-    "ioPrevPath" in historyState &&
-    (historyState as { ioPrevPath?: unknown }).ioPrevPath === targetPath
-  ) {
-    const prevServer = (historyState as { ioPrevServerId?: unknown }).ioPrevServerId;
-    if (prevServer === undefined || prevServer === targetServerId) {
-      return true;
+    "prevHref" in historyState &&
+    typeof (historyState as { prevHref?: unknown }).prevHref === "string"
+      ? (historyState as { prevHref: string }).prevHref
+      : null;
+
+  const candidateUrl = statePrevHref ?? previousUrl ?? null;
+  if (!candidateUrl) return false;
+
+  try {
+    const base = currentHref ?? "http://127.0.0.1";
+    const prev = new URL(candidateUrl, base);
+    if (currentHref) {
+      const cur = new URL(currentHref);
+      if (prev.origin !== cur.origin || prev.pathname !== cur.pathname) return false;
+      const curServer = cur.searchParams.get("server")?.trim() || LOCAL_SERVER_ID;
+      if (curServer !== targetServerId) return false;
     }
+    const prevServer = prev.searchParams.get("server")?.trim() || LOCAL_SERVER_ID;
+    return prevServer === targetServerId && prev.searchParams.get("path") === targetPath;
+  } catch {
     return false;
   }
-  if (previousUrl && currentHref) {
-    try {
-      const prev = new URL(previousUrl, currentHref);
-      const cur = new URL(currentHref);
-      const prevServer = prev.searchParams.get("server")?.trim() || LOCAL_SERVER_ID;
-      const curServer = cur.searchParams.get("server")?.trim() || LOCAL_SERVER_ID;
-      return (
-        prev.origin === cur.origin &&
-        prev.pathname === cur.pathname &&
-        prevServer === curServer &&
-        prevServer === targetServerId &&
-        prev.searchParams.get("path") === targetPath
-      );
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 /** Computes iOS/Android visualViewport offsets for virtual keyboard overlap. */

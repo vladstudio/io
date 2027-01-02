@@ -1,4 +1,10 @@
-import { LOCAL_SERVER_ID, isPathWithinRoot, type SortBy, type SortDir } from "../shared/types";
+import {
+  LOCAL_SERVER_ID,
+  isPathWithinRoot,
+  type FsEntry,
+  type SortBy,
+  type SortDir,
+} from "../shared/types";
 
 export interface ListQuery {
   showHidden: boolean;
@@ -10,70 +16,10 @@ export interface MutationResult {
   dirs: string[];
   selectPath?: string;
   removedPaths?: string[];
+  entries?: FsEntry[];
 }
 
 export type SelectMode = "single" | "toggle" | "range";
-
-export interface Store<T> {
-  get: () => T;
-  set: (updater: T | ((prev: T) => T)) => void;
-  subscribe: (listener: () => void) => () => void;
-}
-
-export function createStore<T>(initial: T): Store<T> {
-  let state = initial;
-  const listeners = new Set<() => void>();
-
-  return {
-    get: () => state,
-    set: (updater) => {
-      const next = typeof updater === "function" ? (updater as (prev: T) => T)(state) : updater;
-      if (Object.is(next, state)) return;
-      state = next;
-      for (const listener of listeners) listener();
-    },
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-  };
-}
-
-export interface AbortSlot {
-  abort: () => void;
-  hasActive: () => boolean;
-  start: () => {
-    signal: AbortSignal;
-    isCurrent: () => boolean;
-    done: () => void;
-  };
-}
-
-export function createAbortSlot(parentSignal: () => AbortSignal): AbortSlot {
-  let current: AbortController | null = null;
-  return {
-    abort() {
-      current?.abort();
-      current = null;
-    },
-    hasActive: () => current !== null,
-    start() {
-      current?.abort();
-      const ac = new AbortController();
-      current = ac;
-      const signal = AbortSignal.any([parentSignal(), ac.signal]);
-      return {
-        signal,
-        isCurrent: () => current === ac,
-        done: () => {
-          if (current === ac) current = null;
-        },
-      };
-    },
-  };
-}
 
 export interface UrlSearchState {
   root: string;
@@ -92,8 +38,24 @@ export interface UrlLocation {
 
 const SEARCH_URL_KEYS = ["search", "open", "q", "regex", "ai", "ignored", "root"] as const;
 
-export function readUrlLocation(): UrlLocation {
-  const params = new URLSearchParams(window.location.search);
+export function sameUrlSearch(
+  a: UrlSearchState | null | undefined,
+  b: UrlSearchState | null | undefined,
+): boolean {
+  if ((a ?? null) === (b ?? null)) return true;
+  if (!a || !b) return false;
+  return (
+    a.root === b.root &&
+    a.open === b.open &&
+    a.query === b.query &&
+    a.kind === b.kind &&
+    Boolean(a.regex) === Boolean(b.regex) &&
+    Boolean(a.ignored) === Boolean(b.ignored)
+  );
+}
+
+export function readUrlLocation(searchStr = window.location.search): UrlLocation {
+  const params = new URLSearchParams(searchStr);
   const serverId = params.get("server")?.trim() || LOCAL_SERVER_ID;
   const rawPath = params.get("path");
   const rawSearch = params.get("search")?.trim();
@@ -136,7 +98,7 @@ export function writeUrlLocation(
   replace = false,
   search: UrlSearchState | null = null,
 ): void {
-  const prev = readUrlLocation();
+  const currentHref = `${window.location.pathname}${window.location.search}`;
   const params = new URLSearchParams(window.location.search);
   if (path) params.set("path", path);
   else params.delete("path");
@@ -155,39 +117,12 @@ export function writeUrlLocation(
   const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
   const curState =
     window.history.state && typeof window.history.state === "object"
-      ? (window.history.state as {
-          ioPrevPath?: string | null;
-          ioPrevServerId?: string;
-          ioPrevSearch?: UrlSearchState;
-        })
+      ? (window.history.state as { prevHref?: string | null })
       : null;
 
   if (replace) {
-    // replaceState never alters history entry i - 1, so preserve ioPrev* verbatim.
-    window.history.replaceState(
-      {
-        ioPath: path,
-        ioServerId: serverId,
-        ...(search && { ioSearch: search }),
-        ioPrevPath: curState?.ioPrevPath ?? null,
-        ioPrevServerId: curState?.ioPrevServerId ?? LOCAL_SERVER_ID,
-        ...(curState?.ioPrevSearch && { ioPrevSearch: curState.ioPrevSearch }),
-      },
-      "",
-      next,
-    );
+    window.history.replaceState({ prevHref: curState?.prevHref ?? null }, "", next);
   } else {
-    window.history.pushState(
-      {
-        ioPath: path,
-        ioServerId: serverId,
-        ...(search && { ioSearch: search }),
-        ioPrevPath: prev.path,
-        ioPrevServerId: prev.serverId,
-        ...(prev.search && { ioPrevSearch: prev.search }),
-      },
-      "",
-      next,
-    );
+    window.history.pushState({ prevHref: currentHref }, "", next);
   }
 }

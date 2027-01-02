@@ -1,17 +1,33 @@
 import { isCancelledError, QueryCache, QueryClient, type QueryKey } from "@tanstack/react-query";
+import { searchFilterToParams } from "../shared/search";
 import {
   apiUrl,
   isPathWithinRoot,
   parentDir,
+  sortEntries,
   type ColumnsResponse,
   type DirListing,
   type FavoritesResponse,
   type FsEntry,
+  type SearchFilter,
+  type SearchResponse,
   type SearchesResponse,
   type ServersResponse,
   type TextPreviewResponse,
 } from "../shared/types";
 import { ApiError, fetchJson, isAbortError } from "./hooks/useActivities";
+
+export interface SearchQueryOpts {
+  regex: boolean;
+  showHidden: boolean;
+  includeIgnored: boolean;
+}
+
+export interface CachedAiAnswer {
+  prompt: string;
+  answer: string;
+  entries: FsEntry[];
+}
 
 export const queryKeys = {
   servers: () => ["servers"] as const,
@@ -24,6 +40,24 @@ export const queryKeys = {
       ? (["s", serverId, "text", path] as const)
       : (["s", serverId, "text", path, mtimeMs] as const),
   favorites: (serverId: string) => ["s", serverId, "favorites"] as const,
+  favoritesMutation: (serverId: string) => ["s", serverId, "favorites", "mutate"] as const,
+  search: (serverId: string, rootPath: string, query: string, opts: SearchQueryOpts) =>
+    [
+      "s",
+      serverId,
+      "search",
+      rootPath,
+      query,
+      opts.regex,
+      opts.showHidden,
+      opts.includeIgnored,
+    ] as const,
+  ai: (
+    serverId: string,
+    rootPath: string,
+    prompt: string,
+    opts: Pick<SearchQueryOpts, "showHidden" | "includeIgnored">,
+  ) => ["s", serverId, "ai", rootPath, prompt, opts.showHidden, opts.includeIgnored] as const,
 };
 
 function listUrl(endpoint: "/api/columns" | "/api/ls", serverId: string, path?: string | null) {
@@ -65,7 +99,7 @@ export const dirQuery = (serverId: string, dirPath: string) => ({
   queryKey: queryKeys.ls(serverId, dirPath),
   queryFn: ({ signal }: { signal: AbortSignal }) =>
     fetchJson<DirListing>(listUrl("/api/ls", serverId, dirPath), { signal }),
-  staleTime: 0,
+  staleTime: Infinity,
 });
 
 export const statQuery = (serverId: string, path: string) => ({
@@ -84,6 +118,25 @@ export const textQuery = (serverId: string, path: string, mtimeMs: number) => ({
   staleTime: Infinity,
 });
 
+export const searchQuery = (
+  serverId: string,
+  rootPath: string,
+  filter: SearchFilter,
+  query: string,
+  opts: SearchQueryOpts,
+) => ({
+  queryKey: queryKeys.search(serverId, rootPath, query, opts),
+  queryFn: ({ signal }: { signal: AbortSignal }) => {
+    const params = searchFilterToParams(opts.regex ? { ...filter, regex: true } : filter, {
+      showHidden: opts.showHidden,
+      includeIgnored: opts.includeIgnored,
+    });
+    params.set("path", rootPath);
+    return fetchJson<SearchResponse>(apiUrl(`/api/search?${params}`, serverId), { signal });
+  },
+  staleTime: 30_000,
+});
+
 export function fetchFresh<T>(
   qc: QueryClient,
   options: {
@@ -94,10 +147,10 @@ export function fetchFresh<T>(
   },
 ): Promise<T> {
   void qc.cancelQueries({ queryKey: options.queryKey, exact: true });
-  return qc.fetchQuery(options);
+  return qc.fetchQuery({ ...options, staleTime: 0 });
 }
 
-export function createIoQueryClient(on502?: () => void): QueryClient {
+export function createIoQueryClient(on502?: () => void, gcTime = 5 * 60_000): QueryClient {
   return new QueryClient({
     queryCache: new QueryCache({
       onError: (err) => {
@@ -108,7 +161,7 @@ export function createIoQueryClient(on502?: () => void): QueryClient {
       queries: {
         retry: false,
         staleTime: 0,
-        gcTime: 5 * 60_000,
+        gcTime,
         structuralSharing: false,
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
@@ -117,31 +170,71 @@ export function createIoQueryClient(on502?: () => void): QueryClient {
   });
 }
 
+function patchParentDirEntry(qc: QueryClient, serverId: string, updated: FsEntry): void {
+  if (updated.path === "/") return;
+  const parentKey = queryKeys.ls(serverId, parentDir(updated.path));
+  const prev = qc.getQueryData<DirListing>(parentKey);
+  if (!prev || !prev.entries.some((e) => e.path === updated.path && e !== updated)) return;
+  qc.setQueryData<DirListing>(parentKey, {
+    ...prev,
+    entries: prev.entries.map((e) => (e.path === updated.path ? updated : e)),
+  });
+}
+
 export function patchCachedEntry(qc: QueryClient, serverId: string, updated: FsEntry): void {
-  if (updated.path !== "/") {
-    const parentKey = queryKeys.ls(serverId, parentDir(updated.path));
-    const prev = qc.getQueryData<DirListing>(parentKey);
-    if (prev) {
-      let hit = false;
-      const entries = prev.entries.map((e) => {
-        if (e.path !== updated.path || e === updated) return e;
-        hit = true;
-        return updated;
-      });
-      if (hit) qc.setQueryData(parentKey, { ...prev, entries });
-    }
-  }
+  patchParentDirEntry(qc, serverId, updated);
   const statKey = queryKeys.stat(serverId, updated.path);
   const prevStat = qc.getQueryData<FsEntry>(statKey);
   if ((prevStat !== undefined || updated.path === "/") && prevStat !== updated) {
     qc.setQueryData(statKey, updated);
   }
+  qc.setQueriesData<SearchResponse>(
+    {
+      predicate: ({ queryKey: [p, sid, kind] }) =>
+        p === "s" && sid === serverId && kind === "search",
+    },
+    (prev) =>
+      prev?.results.some((e) => e.path === updated.path && e !== updated)
+        ? { ...prev, results: prev.results.map((e) => (e.path === updated.path ? updated : e)) }
+        : prev,
+  );
+  qc.setQueriesData<CachedAiAnswer>(
+    {
+      predicate: ({ queryKey: [p, sid, kind] }) => p === "s" && sid === serverId && kind === "ai",
+    },
+    (prev) =>
+      prev?.entries.some((e) => e.path === updated.path && e !== updated)
+        ? { ...prev, entries: prev.entries.map((e) => (e.path === updated.path ? updated : e)) }
+        : prev,
+  );
 }
 
 export function seedCachedEntry(qc: QueryClient, serverId: string, entry: FsEntry): void {
   const statKey = queryKeys.stat(serverId, entry.path);
   if (qc.getQueryData<FsEntry>(statKey) !== entry) qc.setQueryData(statKey, entry);
-  patchCachedEntry(qc, serverId, entry);
+  patchParentDirEntry(qc, serverId, entry);
+}
+
+export function upsertCachedDirEntries(
+  qc: QueryClient,
+  serverId: string,
+  dirPath: string,
+  added: readonly FsEntry[],
+  removedPaths?: readonly string[],
+): void {
+  for (const entry of added) seedCachedEntry(qc, serverId, entry);
+  const parentKey = queryKeys.ls(serverId, dirPath);
+  const prev = qc.getQueryData<DirListing>(parentKey);
+  if (!prev || prev.error) return;
+  const addedForDir = added.filter((e) => parentDir(e.path) === dirPath);
+  const drop = new Set<string>([...(removedPaths ?? []), ...addedForDir.map((e) => e.path)]);
+  if (drop.size === 0 && addedForDir.length === 0) return;
+  const kept = prev.entries.filter((e) => !drop.has(e.path));
+  if (addedForDir.length === 0 && kept.length === prev.entries.length) return;
+  qc.setQueryData<DirListing>(parentKey, {
+    ...prev,
+    entries: sortEntries([...kept, ...addedForDir], "name", "asc"),
+  });
 }
 
 export function seedColumns(qc: QueryClient, serverId: string, res: ColumnsResponse): void {
@@ -155,8 +248,9 @@ export function resolveCachedEntry(
   path: string,
 ): FsEntry | null {
   if (path !== "/") {
-    const parent = qc.getQueryData<DirListing>(queryKeys.ls(serverId, parentDir(path)));
-    const hit = parent?.entries.find((e) => e.path === path);
+    const hit = qc
+      .getQueryData<DirListing>(queryKeys.ls(serverId, parentDir(path)))
+      ?.entries.find((e) => e.path === path);
     if (hit) return hit;
   }
   return qc.getQueryData<FsEntry>(queryKeys.stat(serverId, path)) ?? null;
@@ -173,8 +267,42 @@ export function evictCachedSubtree(
       prefix === "s" &&
       sid === serverId &&
       typeof path === "string" &&
-      (kind === "ls" || kind === "stat" || kind === "text") &&
+      (kind === "ls" || kind === "stat" || kind === "text" || kind === "search" || kind === "ai") &&
       roots.some((root) => isPathWithinRoot(path, root)),
+  });
+}
+
+export function invalidateSearchUnder(
+  qc: QueryClient,
+  serverId: string,
+  dirs: readonly string[],
+  removedPaths?: readonly string[],
+): void {
+  if (dirs.length === 0 && !removedPaths?.length) return;
+  if (removedPaths?.length) {
+    qc.setQueriesData<CachedAiAnswer>(
+      {
+        predicate: ({ queryKey: [p, sid, kind] }) => p === "s" && sid === serverId && kind === "ai",
+      },
+      (prev) =>
+        prev
+          ? {
+              ...prev,
+              entries: prev.entries.filter(
+                (e) => !removedPaths.some((rp) => isPathWithinRoot(e.path, rp)),
+              ),
+            }
+          : prev,
+    );
+  }
+  void qc.invalidateQueries({
+    predicate: ({ queryKey: [p, sid, kind, root] }) =>
+      p === "s" &&
+      sid === serverId &&
+      kind === "search" &&
+      typeof root === "string" &&
+      (dirs.some((d) => isPathWithinRoot(d, root)) ||
+        Boolean(removedPaths?.some((rp) => isPathWithinRoot(rp, root)))),
   });
 }
 

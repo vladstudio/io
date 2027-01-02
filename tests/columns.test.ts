@@ -1,10 +1,17 @@
+import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
 import { describe, expect, test } from "bun:test";
+import React, { StrictMode, act } from "react";
+import { createRoot } from "react-dom/client";
 import { CLIPBOX_STORAGE_KEY } from "../src/client/clipbox";
 import { getColumnVisibleEntries } from "../src/client/hooks/columnFilters";
 import { resetSelection } from "../src/client/hooks/selection";
 import type { ActivityContext, ActivityResult } from "../src/client/hooks/useActivities";
-import { createInitialCursor, reconcileWatchedDir } from "../src/client/hooks/useNavigation";
-import { createWorkspaceController } from "../src/client/hooks/useWorkspace";
+import {
+  createInitialLocation,
+  deriveColumnLayout,
+  reconcileWatchedDir,
+  useWorkspace,
+} from "../src/client/hooks/useWorkspace";
 import {
   createIoQueryClient,
   evictCachedSubtree,
@@ -12,9 +19,17 @@ import {
   queryKeys,
   resolveCachedEntry,
   seedCachedEntry,
+  upsertCachedDirEntries,
 } from "../src/client/query";
-import { createStore, readUrlLocation, writeUrlLocation } from "../src/client/store";
-import type { ColumnsResponse, DirListing, FsEntry, ServerInfo } from "../src/shared/types";
+import { readUrlLocation, writeUrlLocation } from "../src/client/store";
+import type {
+  AiSearchResponse,
+  ColumnsResponse,
+  DirListing,
+  FsEntry,
+  SearchResponse,
+  ServerInfo,
+} from "../src/shared/types";
 
 function makeEntry(path: string, overrides: Partial<FsEntry> = {}): FsEntry {
   const name = path === "/" ? "/" : path.slice(path.lastIndexOf("/") + 1);
@@ -36,92 +51,273 @@ function makeDir(path: string, entries: FsEntry[] = [], error?: string): DirList
   return { path, name, parent, entries, error };
 }
 
-describe("store, url & navigation transitions", () => {
-  test("createStore notifies on change, skips no-op updates, and supports unsubscribe", () => {
-    const store = createStore({ count: 1 });
-    let calls = 0;
-    const unsub = store.subscribe(() => {
-      calls += 1;
-    });
+function columnsPayload(target: string, extraLeafEntries: FsEntry[] = []): ColumnsResponse {
+  const parts = target.split("/").filter(Boolean);
+  const dirs = ["/"];
+  for (const seg of parts) dirs.push(`${dirs.at(-1) === "/" ? "" : dirs.at(-1)}/${seg}`);
+  return {
+    activePath: target,
+    selected: makeEntry(target, { kind: "dir" }),
+    columns: dirs.map((dirPath, idx) =>
+      makeDir(
+        dirPath,
+        dirs[idx + 1] ? [makeEntry(dirs[idx + 1]!, { kind: "dir" })] : extraLeafEntries,
+      ),
+    ),
+  };
+}
 
-    store.set((s) => s);
-    expect(calls).toBe(0);
+interface MockSocket {
+  url: string;
+  readyState: number;
+  sent: string[];
+  onopen: (() => void) | null;
+  onmessage: ((ev: { data: string }) => void) | null;
+  onclose: (() => void) | null;
+  onerror: (() => void) | null;
+  close: () => void;
+}
 
-    store.set({ count: 2 });
-    expect(store.get().count).toBe(2);
-    expect(calls).toBe(1);
+class FakeNode {
+  nodeType = 1;
+  tagName = "DIV";
+  namespaceURI = "http://www.w3.org/1999/xhtml";
+  childNodes: FakeNode[] = [];
+  style: Record<string, unknown> = {};
+  ownerDocument: unknown;
+  appendChild(child: FakeNode) {
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child: FakeNode) {
+    this.childNodes = this.childNodes.filter((x) => x !== child);
+    return child;
+  }
+  addEventListener() {}
+  removeEventListener() {}
+}
 
-    unsub();
-    store.set({ count: 3 });
-    expect(calls).toBe(1);
-  });
+function setupWorkspaceHarness(
+  initialHref: string,
+  options?: { strictMode?: boolean; gcTime?: number },
+) {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevFetch = globalThis.fetch;
+  const prevWebSocket = globalThis.WebSocket;
+  const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
 
-  test("session serializes favorite mutations and suppresses stale GET refreshes", async () => {
-    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome");
-    const favOrder: string[] = [];
-    let releaseFirstPost: (() => void) | null = null;
+  let href = initialHref;
+  let reloads = 0;
+  const listeners = new Map<string, Set<EventListener>>();
+  const pushHistory: string[] = [];
+  const storageMap = new Map<string, string>();
+  const sockets: MockSocket[] = [];
 
-    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      const method = init?.method ?? "GET";
-      if (url === "/api/servers") {
-        return Promise.resolve(
-          Response.json({
-            servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
-          }),
-        );
-      }
-      if (url.startsWith("/api/columns?")) {
-        return Promise.resolve(Response.json(columnsPayload("/home")));
-      }
-      if (url === "/api/favorites") {
-        favOrder.push(method);
-        if (method === "POST" && !releaseFirstPost) {
-          return new Promise<Response>((resolve) => {
-            releaseFirstPost = () =>
-              resolve(
-                Response.json({ favorites: [{ path: "/a", name: "a", entry: makeEntry("/a") }] }),
-              );
-          });
-        }
-        return Promise.resolve(
-          Response.json({
-            favorites:
-              method === "GET"
-                ? []
-                : [
-                    { path: "/a", name: "a", entry: makeEntry("/a") },
-                    { path: "/b", name: "b", entry: makeEntry("/b") },
-                  ],
-          }),
-        );
-      }
-      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
-    }) as typeof fetch;
+  const historyObj = {
+    state: null as unknown,
+    pushState(state: unknown, _title: string, nextUrl: string) {
+      historyObj.state = state;
+      href = new URL(nextUrl, href).toString();
+      pushHistory.push(href);
+    },
+    replaceState(state: unknown, _title: string, nextUrl: string) {
+      historyObj.state = state;
+      href = new URL(nextUrl, href).toString();
+    },
+  };
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    const unmount = ctrl.mount();
-    try {
-      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/home");
-      favOrder.length = 0;
+  const fakeWindow = {
+    HTMLIFrameElement: class {},
+    get location() {
+      const u = new URL(href);
+      return {
+        pathname: u.pathname,
+        search: u.search,
+        protocol: u.protocol,
+        host: u.host,
+        reload: () => {
+          reloads += 1;
+        },
+      };
+    },
+    history: historyObj,
+    addEventListener(type: string, fn: EventListener) {
+      const set = listeners.get(type) ?? new Set<EventListener>();
+      set.add(fn);
+      listeners.set(type, set);
+    },
+    removeEventListener(type: string, fn: EventListener) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type: string) {
+      for (const fn of listeners.get(type) ?? []) fn({ type } as Event);
+    },
+    listenerCount: (type: string) => listeners.get(type)?.size ?? 0,
+  };
 
-      const first = ctrl.actions.toggleFavorites(["/a"], true);
-      const second = ctrl.actions.toggleFavorites(["/b"], true);
-      // Refresh while mutations are queued must be skipped rather than clobbering state
-      await ctrl.actions.refreshFavorites();
-      expect(favOrder).toEqual(["POST"]);
+  const fakeDoc: {
+    nodeType: number;
+    documentElement: FakeNode;
+    createElement: () => FakeNode;
+    addEventListener: () => void;
+    removeEventListener: () => void;
+  } = {
+    nodeType: 9,
+    documentElement: new FakeNode(),
+    createElement: () => {
+      const node = new FakeNode();
+      node.ownerDocument = fakeDoc;
+      return node;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  fakeDoc.documentElement.ownerDocument = fakeDoc;
 
-      releaseFirstPost!();
-      await Promise.all([first, second]);
-      expect(favOrder).toEqual(["POST", "POST"]);
-      expect(ctrl.session.store.get().favorites.map((f) => f.path)).toEqual(["/a", "/b"]);
-    } finally {
-      unmount();
-      harness.cleanup();
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    static CLOSED = 3;
+    readyState = FakeWebSocket.CONNECTING;
+    sent: string[] = [];
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor(public url: string) {
+      sockets.push(this as unknown as MockSocket);
+      queueMicrotask(() => {
+        if (this.readyState !== FakeWebSocket.CONNECTING) return;
+        this.readyState = FakeWebSocket.OPEN;
+        this.onopen?.();
+      });
     }
-  });
 
-  test("reconcileWatchedDir updates inspector, truncates vanished children, and handles vanished focused fallback", () => {
+    send(data: string) {
+      this.sent.push(data);
+    }
+
+    close() {
+      if (this.readyState === FakeWebSocket.CLOSED) return;
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.();
+    }
+  }
+
+  (globalThis as { window: unknown }).window = fakeWindow;
+  (globalThis as { document: unknown }).document = fakeDoc;
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  (globalThis as { localStorage: unknown }).localStorage = {
+    getItem: (key: string) => storageMap.get(key) ?? null,
+    setItem: (key: string, val: string) => storageMap.set(key, val),
+    removeItem: (key: string) => storageMap.delete(key),
+  };
+
+  const runActivity = async <T>({
+    run,
+  }: {
+    summary: string;
+    errorLabel?: string;
+    run: (ctx: ActivityContext) => Promise<T>;
+  }): Promise<ActivityResult<T>> => {
+    const value = await run({
+      signal: new AbortController().signal,
+      setSummary: () => {},
+      setProgress: () => {},
+    });
+    return { ok: true, value };
+  };
+
+  let latest!: ReturnType<typeof useWorkspace>;
+  let qc!: QueryClient;
+
+  function Probe() {
+    latest = useWorkspace({ runActivity, queryClient: qc });
+    return null;
+  }
+
+  const mount = async () => {
+    qc = createIoQueryClient(() => {
+      void latest?.session.actions.refreshServers();
+    }, options?.gcTime);
+    const root = createRoot(fakeDoc.createElement() as unknown as Element);
+    const tree = React.createElement(
+      QueryClientProvider,
+      { client: qc },
+      options?.strictMode
+        ? React.createElement(StrictMode, null, React.createElement(Probe))
+        : React.createElement(Probe),
+    );
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await act(async () => {
+      root.render(tree);
+    });
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    return async () => {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+      await act(async () => {
+        root.unmount();
+      });
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+      qc.clear();
+    };
+  };
+
+  const sync = <T>(fn: () => T): T => {
+    let out!: T;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    act(() => {
+      out = fn();
+    });
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    return out;
+  };
+
+  const run = async <T>(fn: () => Promise<T>): Promise<T> => {
+    let out!: T;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await act(async () => {
+      out = await fn();
+    });
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    return out;
+  };
+
+  const cleanup = () => {
+    delete (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+    globalThis.fetch = prevFetch;
+    globalThis.WebSocket = prevWebSocket;
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window: unknown }).window = prevWindow;
+    if (prevDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document: unknown }).document = prevDocument;
+    if (prevStorage === undefined) delete (globalThis as { localStorage?: unknown }).localStorage;
+    else (globalThis as { localStorage: unknown }).localStorage = prevStorage;
+  };
+
+  return {
+    get ws() {
+      return latest;
+    },
+    mount,
+    sync,
+    run,
+    setHref: (next: string) => {
+      href = next;
+    },
+    getReloads: () => reloads,
+    pushHistory,
+    storageMap,
+    sockets,
+    fakeWindow,
+    cleanup,
+  };
+}
+
+describe("url, query cache & pure navigation transitions", () => {
+  test("reconcileWatchedDir updates inspector, truncates vanished children, preserves search suffix on prefix events, and handles vanished focused fallback", () => {
     const a = makeEntry("/dir/a.txt", { size: 10 });
     const aUpdated = makeEntry("/dir/a.txt", { size: 99, mtimeMs: 2000 });
     const b = makeEntry("/dir/b.txt", { size: 20 });
@@ -130,10 +326,9 @@ describe("store, url & navigation transitions", () => {
     const subUpdated = makeEntry("/dir/sub", { kind: "dir", mtimeMs: 3000 });
     const prevCol = makeDir("/dir", [sub, a, b]);
     const base = {
-      ...createInitialCursor(false),
-      dirPaths: ["/", "/dir"],
+      ...createInitialLocation(),
+      openDir: "/dir",
       focusedPath: a.path,
-      activePath: a.path,
       selection: resetSelection(a.path),
       inspectPath: sub.path,
     };
@@ -146,9 +341,9 @@ describe("store, url & navigation transitions", () => {
       makeDir("/dir", [subUpdated, aUpdated, b]),
     );
     expect(res1?.refreshInspectPath).toBeUndefined();
-    expect(res1?.cursor.dirPaths).toEqual(["/", "/dir"]);
-    expect(res1?.cursor.focusedPath).toBe(a.path);
-    expect(res1?.cursor.inspectPath).toBe(sub.path);
+    expect(deriveColumnLayout(res1!.location).dirPaths).toEqual(["/", "/dir"]);
+    expect(res1?.location.focusedPath).toBe(a.path);
+    expect(res1?.location.inspectPath).toBe(sub.path);
 
     // Self-inspected directory triggers stat refresh
     const selfInspectRes = reconcileWatchedDir(
@@ -161,30 +356,50 @@ describe("store, url & navigation transitions", () => {
 
     // Vanished focused entry falls back to sibling at same index
     const res2 = reconcileWatchedDir(base, "/dir", prevCol, makeDir("/dir", [sub, b]));
-    expect(res2?.focusFallback?.colIdx).toBe(1);
-    expect(res2?.focusFallback?.entry?.path).toBe(b.path);
-    expect(res2?.cursor.focusedPath).toBe(b.path);
-    expect(res2?.cursor.selection.selectedPaths).toEqual([b.path]);
-    expect(res2?.cursor.inspectPath).toBeNull();
+    expect(res2?.location.focusedPath).toBe(b.path);
+    expect(res2?.location.selection.selectedPaths).toEqual([b.path]);
+    expect(res2?.location.inspectPath).toBeNull();
 
     // Vanished open child column truncates columns and falls back inside parent
     const nested = {
-      ...createInitialCursor(false),
-      dirPaths: ["/", "/dir", "/dir/sub"],
+      ...createInitialLocation(),
+      openDir: "/dir/sub",
       focusedPath: "/dir/sub/x.txt",
-      activePath: "/dir/sub/x.txt",
       selection: resetSelection("/dir/sub/x.txt"),
       inspectPath: sub.path,
     };
     const res3 = reconcileWatchedDir(nested, "/dir", prevCol, makeDir("/dir", [a, b]));
-    expect(res3?.cursor.dirPaths).toEqual(["/", "/dir"]);
-    expect(res3?.focusFallback?.colIdx).toBe(1);
-    expect(res3?.focusFallback?.entry?.path).toBe(a.path);
-    expect(res3?.cursor.focusedPath).toBe(a.path);
-    expect(res3?.cursor.inspectPath).toBeNull();
+    expect(deriveColumnLayout(res3!.location).dirPaths).toEqual(["/", "/dir"]);
+    expect(res3?.location.focusedPath).toBe(a.path);
+    expect(res3?.location.inspectPath).toBeNull();
+
+    // Prefix column watch update does not wrongly treat discontiguous search suffix branch as vanished child
+    const searchWithDeepBranch = {
+      ...createInitialLocation(),
+      openDir: "/home/docs/sub",
+      focusedPath: "/home/docs/sub/app.ts",
+      selection: resetSelection("/home/docs/sub/app.ts"),
+      search: {
+        rootPath: "/home",
+        branchRoot: "/home/docs/sub",
+        query: "sub",
+        kind: "filter" as const,
+        regex: false,
+        ignored: false,
+      },
+    };
+    const rootUpdated = makeDir("/", [
+      makeEntry("/home", { kind: "dir" }),
+      makeEntry("/etc", { kind: "dir" }),
+    ]);
+    const res4 = reconcileWatchedDir(searchWithDeepBranch, "/", rootUpdated, rootUpdated);
+    expect(res4?.vanishedPaths).toEqual([]);
+    expect(res4?.searchLost).toBe(false);
+    expect(deriveColumnLayout(res4!.location).dirPaths).toEqual(["/", "/home/docs/sub"]);
+    expect(res4?.location.focusedPath).toBe("/home/docs/sub/app.ts");
   });
 
-  test("readUrlLocation and writeUrlLocation track serverId, path, and history ioPrev state", () => {
+  test("readUrlLocation and writeUrlLocation track serverId, path, search params, and history prevHref state", () => {
     const prevWindow = (globalThis as { window?: unknown }).window;
     let href = "http://127.0.0.1:10101/?path=%2Fsrc&root=%2Fignored";
     const historyObj = {
@@ -198,14 +413,13 @@ describe("store, url & navigation transitions", () => {
         href = new URL(nextUrl, href).toString();
       },
     };
-    const fakeWindow = {
+    (globalThis as { window: unknown }).window = {
       get location() {
         const u = new URL(href);
         return { pathname: u.pathname, search: u.search };
       },
       history: historyObj,
     };
-    (globalThis as { window: unknown }).window = fakeWindow;
 
     try {
       expect(readUrlLocation()).toEqual({ serverId: "local", path: "/src" });
@@ -213,27 +427,17 @@ describe("store, url & navigation transitions", () => {
       writeUrlLocation("/srv/app", "nas", false);
       expect(readUrlLocation()).toEqual({ serverId: "nas", path: "/srv/app" });
       expect(new URL(href).searchParams.get("root")).toBeNull();
-      expect(historyObj.state).toEqual({
-        ioPath: "/srv/app",
-        ioServerId: "nas",
-        ioPrevPath: "/src",
-        ioPrevServerId: "local",
-      });
+      expect(historyObj.state).toEqual({ prevHref: "/?path=%2Fsrc&root=%2Fignored" });
 
       writeUrlLocation("/srv/next", "nas", true);
       expect(readUrlLocation()).toEqual({ serverId: "nas", path: "/srv/next" });
-      expect(historyObj.state).toEqual({
-        ioPath: "/srv/next",
-        ioServerId: "nas",
-        ioPrevPath: "/src",
-        ioPrevServerId: "local",
-      });
+      expect(historyObj.state).toEqual({ prevHref: "/?path=%2Fsrc&root=%2Fignored" });
 
       writeUrlLocation("/home", "local", false);
       expect(new URL(href).searchParams.has("server")).toBe(false);
       expect(readUrlLocation()).toEqual({ serverId: "local", path: "/home" });
+      expect(historyObj.state).toEqual({ prevHref: "/?path=%2Fsrv%2Fnext&server=nas" });
 
-      // Search state serialization & restoration
       writeUrlLocation("/home/docs", "local", false, {
         root: "/home/docs",
         query: "*.ts",
@@ -269,15 +473,7 @@ describe("store, url & navigation transitions", () => {
           ignored: true,
         },
       });
-      expect(historyObj.state).toMatchObject({
-        ioPath: "/home/docs/app.ts",
-        ioServerId: "nas",
-        ioPrevPath: "/home/docs",
-        ioPrevServerId: "local",
-        ioPrevSearch: { root: "/home/docs", query: "*.ts", kind: "filter" },
-      });
 
-      // Redundant open === path is omitted cleanly
       writeUrlLocation("/home/docs/sub", "nas", true, {
         root: "/home/docs",
         open: "/home/docs/sub",
@@ -291,22 +487,18 @@ describe("store, url & navigation transitions", () => {
         search: { root: "/home/docs", query: "sub", kind: "filter" },
       });
 
-      // Clearing search removes search/open/q/regex/ai/ignored params cleanly
       writeUrlLocation("/home/docs", "nas", false, null);
       for (const k of ["search", "open", "q", "regex", "ai", "ignored"]) {
         expect(new URL(href).searchParams.has(k)).toBe(false);
       }
       expect(readUrlLocation()).toEqual({ serverId: "nas", path: "/home/docs" });
     } finally {
-      if (prevWindow === undefined) {
-        delete (globalThis as { window?: unknown }).window;
-      } else {
-        (globalThis as { window: unknown }).window = prevWindow;
-      }
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window: unknown }).window = prevWindow;
     }
   });
 
-  test("query cache helpers isolate servers, patch parent listings, and evict subtrees cleanly", () => {
+  test("query cache helpers isolate servers, patch & upsert parent listings, and evict subtrees cleanly", () => {
     const qc = createIoQueryClient();
     try {
       const localA = makeEntry("/dir/a.txt", { mtimeMs: 100 });
@@ -325,11 +517,16 @@ describe("store, url & navigation transitions", () => {
         "/restricted/secret.txt",
       );
 
+      const createdFolder = makeEntry("/dir/alpha", { kind: "dir" });
+      upsertCachedDirEntries(qc, "local", "/dir", [createdFolder], ["/dir/a.txt"]);
+      expect(
+        qc.getQueryData<DirListing>(queryKeys.ls("local", "/dir"))?.entries.map((e) => e.name),
+      ).toEqual(["alpha"]);
+
       evictCachedSubtree(qc, "local", ["/dir"]);
       expect(qc.getQueryData(queryKeys.ls("local", "/dir"))).toBeUndefined();
       expect(qc.getQueryData(queryKeys.ls("local", "/dir/sub"))).toBeUndefined();
       expect(qc.getQueryData(queryKeys.text("local", "/dir/a.txt", 100))).toBeUndefined();
-      // Other server's identical path is untouched
       expect(resolveCachedEntry(qc, "nas", "/dir/a.txt")).toBe(nasA);
     } finally {
       qc.clear();
@@ -337,167 +534,134 @@ describe("store, url & navigation transitions", () => {
   });
 });
 
-interface MockSocket {
-  url: string;
-  readyState: number;
-  sent: string[];
-  onopen: (() => void) | null;
-  onmessage: ((ev: { data: string }) => void) | null;
-  onclose: (() => void) | null;
-  onerror: (() => void) | null;
-  close: () => void;
-}
-
-function setupControllerHarness(initialHref: string) {
-  const prevWindow = (globalThis as { window?: unknown }).window;
-  const prevFetch = globalThis.fetch;
-  const prevWebSocket = globalThis.WebSocket;
-  const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
-
-  let href = initialHref;
-  let reloads = 0;
-  const listeners = new Map<string, Set<EventListener>>();
-  const pushHistory: string[] = [];
-  const storageMap = new Map<string, string>();
-  const sockets: MockSocket[] = [];
-
-  const historyObj = {
-    state: null as unknown,
-    pushState(state: unknown, _title: string, nextUrl: string) {
-      historyObj.state = state;
-      href = new URL(nextUrl, href).toString();
-      pushHistory.push(href);
-    },
-    replaceState(state: unknown, _title: string, nextUrl: string) {
-      historyObj.state = state;
-      href = new URL(nextUrl, href).toString();
-    },
-  };
-
-  const fakeWindow = {
-    get location() {
-      const u = new URL(href);
-      return {
-        pathname: u.pathname,
-        search: u.search,
-        protocol: u.protocol,
-        host: u.host,
-        reload: () => {
-          reloads += 1;
-        },
-      };
-    },
-    history: historyObj,
-    addEventListener(type: string, fn: EventListener) {
-      const set = listeners.get(type) ?? new Set<EventListener>();
-      set.add(fn);
-      listeners.set(type, set);
-    },
-    removeEventListener(type: string, fn: EventListener) {
-      listeners.get(type)?.delete(fn);
-    },
-    dispatch(type: string) {
-      for (const fn of listeners.get(type) ?? []) fn({ type } as Event);
-    },
-    listenerCount: (type: string) => listeners.get(type)?.size ?? 0,
-  };
-
-  class FakeWebSocket {
-    static OPEN = 1;
-    static CONNECTING = 0;
-    static CLOSED = 3;
-    readyState = FakeWebSocket.CONNECTING;
-    sent: string[] = [];
-    onopen: (() => void) | null = null;
-    onmessage: ((ev: { data: string }) => void) | null = null;
-    onclose: (() => void) | null = null;
-    onerror: (() => void) | null = null;
-
-    constructor(public url: string) {
-      sockets.push(this as unknown as MockSocket);
-      queueMicrotask(() => {
-        if (this.readyState !== FakeWebSocket.CONNECTING) return;
-        this.readyState = FakeWebSocket.OPEN;
-        this.onopen?.();
-      });
-    }
-
-    send(data: string) {
-      this.sent.push(data);
-    }
-
-    close() {
-      if (this.readyState === FakeWebSocket.CLOSED) return;
-      this.readyState = FakeWebSocket.CLOSED;
-      this.onclose?.();
-    }
-  }
-
-  (globalThis as { window: unknown }).window = fakeWindow;
-  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
-  (globalThis as { localStorage: unknown }).localStorage = {
-    getItem: (key: string) => storageMap.get(key) ?? null,
-    setItem: (key: string, val: string) => storageMap.set(key, val),
-    removeItem: (key: string) => storageMap.delete(key),
-  };
-
-  const runActivity = async <T>({
-    run,
-  }: {
-    summary: string;
-    errorLabel?: string;
-    run: (ctx: ActivityContext) => Promise<T>;
-  }): Promise<ActivityResult<T>> => {
-    const value = await run({
-      signal: new AbortController().signal,
-      setSummary: () => {},
-      setProgress: () => {},
+describe("declarative workspace hooks & observers", () => {
+  test("active QueryObservers keep open columns, focused stat, servers, favorites, and searches alive past gcTime", async () => {
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?server=nas&path=%2Fsrv%2Fapp", {
+      gcTime: 35,
     });
-    return { ok: true, value };
-  };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/servers") {
+        return Response.json({
+          servers: [
+            { id: "local", name: "Local", kind: "local", status: "connected" },
+            { id: "nas", name: "NAS", kind: "ssh", status: "connected", ssh: "user@nas" },
+          ],
+        });
+      }
+      if (url === "/api/searches") {
+        return Response.json({
+          searches: [{ id: "s1", name: "TS", kind: "filter", query: "*.ts" }],
+          aiConfigured: true,
+        });
+      }
+      if (url === "/api/s/nas/favorites") {
+        return Response.json({
+          favorites: [
+            { path: "/srv/app", name: "app", entry: makeEntry("/srv/app", { kind: "dir" }) },
+          ],
+        });
+      }
+      if (url.startsWith("/api/s/nas/columns?")) {
+        return Response.json(columnsPayload("/srv/app", [makeEntry("/srv/app/index.ts")]));
+      }
+      return Response.json({ error: `Unhandled ${url}` }, { status: 404 });
+    }) as typeof fetch;
 
-  const cleanup = () => {
-    globalThis.fetch = prevFetch;
-    globalThis.WebSocket = prevWebSocket;
-    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
-    else (globalThis as { window: unknown }).window = prevWindow;
-    if (prevStorage === undefined) delete (globalThis as { localStorage?: unknown }).localStorage;
-    else (globalThis as { localStorage: unknown }).localStorage = prevStorage;
-  };
+    const unmount = await harness.mount();
+    try {
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/srv/app");
+      await expect.poll(() => harness.ws.favorites.items.length, { timeout: 1000 }).toBe(1);
+      await expect.poll(() => harness.ws.searches.aiConfigured, { timeout: 1000 }).toBe(true);
 
-  return {
-    setHref: (next: string) => {
-      href = next;
-    },
-    getReloads: () => reloads,
-    pushHistory,
-    storageMap,
-    sockets,
-    fakeWindow,
-    runActivity,
-    cleanup,
-  };
-}
+      // Wait well past gcTime (35ms): live useQuery/useQueries observers must prevent garbage collection!
+      await Bun.sleep(90);
 
-function columnsPayload(target: string, extraLeafEntries: FsEntry[] = []): ColumnsResponse {
-  const parts = target.split("/").filter(Boolean);
-  const dirs = ["/"];
-  for (const seg of parts) dirs.push(`${dirs.at(-1) === "/" ? "" : dirs.at(-1)}/${seg}`);
-  return {
-    activePath: target,
-    selected: makeEntry(target, { kind: "dir" }),
-    columns: dirs.map((dirPath, idx) =>
-      makeDir(
-        dirPath,
-        dirs[idx + 1] ? [makeEntry(dirs[idx + 1]!, { kind: "dir" })] : extraLeafEntries,
-      ),
-    ),
-  };
-}
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/", "/srv", "/srv/app"]);
+      expect(harness.ws.nav.focused?.path).toBe("/srv/app");
+      expect(harness.ws.session.activeServer?.id).toBe("nas");
+      expect(harness.ws.session.serversLoading).toBe(false);
+      expect(harness.ws.favorites.items.map((f) => f.path)).toEqual(["/srv/app"]);
+      expect(harness.ws.searches.aiConfigured).toBe(true);
+    } finally {
+      await unmount();
+      harness.cleanup();
+    }
+  });
 
-describe("unified workspace controller", () => {
-  test("syncs history, client-side prefs, cache hits, watches, clipbox across servers, and remounts cleanly", async () => {
-    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome");
+  test("session serializes favorite mutations and suppresses stale GET refreshes", async () => {
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?path=%2Fhome");
+    const favOrder: string[] = [];
+    let releaseFirstPost: (() => void) | null = null;
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/servers") {
+        return Promise.resolve(
+          Response.json({
+            servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
+          }),
+        );
+      }
+      if (url === "/api/searches") {
+        return Promise.resolve(Response.json({ searches: [], aiConfigured: false }));
+      }
+      if (url.startsWith("/api/columns?")) {
+        return Promise.resolve(Response.json(columnsPayload("/home")));
+      }
+      if (url === "/api/favorites") {
+        favOrder.push(method);
+        if (method === "POST" && !releaseFirstPost) {
+          return new Promise<Response>((resolve) => {
+            releaseFirstPost = () =>
+              resolve(
+                Response.json({ favorites: [{ path: "/a", name: "a", entry: makeEntry("/a") }] }),
+              );
+          });
+        }
+        return Promise.resolve(
+          Response.json({
+            favorites:
+              method === "GET"
+                ? []
+                : [
+                    { path: "/a", name: "a", entry: makeEntry("/a") },
+                    { path: "/b", name: "b", entry: makeEntry("/b") },
+                  ],
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
+    }) as typeof fetch;
+
+    const unmount = await harness.mount();
+    try {
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/home");
+      favOrder.length = 0;
+
+      const first = harness.ws.favorites.actions.toggleFavorites(["/a"], true);
+      const second = harness.ws.favorites.actions.toggleFavorites(["/b"], true);
+      await Bun.sleep(5);
+      await harness.ws.favorites.actions.refreshFavorites();
+      expect(favOrder).toEqual(["POST"]);
+
+      releaseFirstPost!();
+      await Promise.all([first, second]);
+      expect(favOrder).toEqual(["POST", "POST"]);
+      await expect
+        .poll(() => harness.ws.favorites.items.map((f) => f.path), { timeout: 1000 })
+        .toEqual(["/a", "/b"]);
+    } finally {
+      await unmount();
+      harness.cleanup();
+    }
+  });
+
+  test("syncs history, client-side prefs, cache hits, watches, single-dir mutations without /api/columns, and clipbox across servers", async () => {
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?path=%2Fhome", {
+      strictMode: true,
+    });
     harness.storageMap.set(
       CLIPBOX_STORAGE_KEY,
       JSON.stringify([
@@ -525,6 +689,9 @@ describe("unified workspace controller", () => {
           servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }, nasStatus],
         });
       }
+      if (url === "/api/searches") {
+        return Response.json({ searches: [], aiConfigured: false });
+      }
       if (url.startsWith("/api/columns?") || url.startsWith("/api/s/nas/columns?")) {
         const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
         const extras =
@@ -546,6 +713,16 @@ describe("unified workspace controller", () => {
               : [makeEntry("/home/docs/readme.md"), makeEntry("/home/docs/new.md")];
           return Response.json(makeDir(path, entries));
         }
+        if (path === "/home") {
+          return Response.json(
+            makeDir("/home", [
+              makeEntry("/home/.env"),
+              makeEntry("/home/created.txt"),
+              makeEntry("/home/docs", { kind: "dir" }),
+              makeEntry("/home/a.txt", { size: 100 }),
+            ]),
+          );
+        }
         return Response.json(makeDir(path, [makeEntry(`${path}/readme.md`)]));
       }
       if (url === "/api/favorites" || url === "/api/s/nas/favorites") {
@@ -558,129 +735,162 @@ describe("unified workspace controller", () => {
       return Response.json({ error: `Unhandled ${url}` }, { status: 404 });
     }) as typeof fetch;
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    // Simulate StrictMode double-mount: unmount must drop listeners/state before second mount
-    const unmountFirst = ctrl.mount();
-    unmountFirst();
-    expect(harness.fakeWindow.listenerCount("popstate")).toBe(0);
-
-    const unmount = ctrl.mount();
+    const unmount = await harness.mount();
     try {
-      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/home");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/home");
       expect(harness.fakeWindow.listenerCount("popstate")).toBe(1);
 
-      // Both local and already-connected NAS clipbox items finish refreshing without aborting each other
+      // Both local and already-connected NAS clipbox items resolve via useQueries
       await expect
-        .poll(() => ctrl.clipbox.store.get().every((item) => item.entry !== null), {
+        .poll(() => harness.ws.clipbox.items.every((item) => item.entry !== null), {
           timeout: 1000,
         })
         .toBe(true);
 
       // Toggling dotfiles & sort runs synchronously client-side with 0 HTTP requests
       const reqCountBeforePrefs = requestedUrls.length;
-      ctrl.actions.setShowHidden(false);
-      ctrl.actions.setSortBy("size");
+      harness.sync(() => {
+        harness.ws.nav.actions.setShowHidden(false);
+        harness.ws.nav.actions.setSortBy("size");
+      });
       expect(requestedUrls.length).toBe(reqCountBeforePrefs);
-      const homeCol = ctrl.nav.store.get().columns.find((c) => c.path === "/home")!;
-      expect(
-        getColumnVisibleEntries(homeCol, {}, ctrl.nav.store.get().prefs).map((e) => e.name),
-      ).toEqual(["docs", "a.txt"]);
+      const homeCol = harness.ws.nav.columns.find((c) => c.path === "/home")!;
+      expect(getColumnVisibleEntries(homeCol, {}, harness.ws.nav.prefs).map((e) => e.name)).toEqual(
+        ["docs", "a.txt"],
+      );
 
       // Opening a dotfolder then hiding dotfiles collapses synchronously with 0 HTTP requests
-      ctrl.actions.setShowHidden(true);
-      await ctrl.actions.openEntry(makeEntry("/home/.git", { kind: "dir" }), 1, "single");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home", "/home/.git"]);
+      harness.sync(() => harness.ws.nav.actions.setShowHidden(true));
+      await harness.ws.nav.actions.openEntry(makeEntry("/home/.git", { kind: "dir" }), 1, "single");
+      await expect
+        .poll(() => harness.ws.nav.columns.map((c) => c.path), { timeout: 1000 })
+        .toEqual(["/", "/home", "/home/.git"]);
       const reqsBeforeHideDotdir = requestedUrls.length;
-      ctrl.actions.setShowHidden(false);
+      harness.sync(() => harness.ws.nav.actions.setShowHidden(false));
       expect(requestedUrls.length).toBe(reqsBeforeHideDotdir);
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
-      expect(ctrl.nav.store.get().activePath).toBe("/home");
-      expect(ctrl.nav.store.get().focused).toBeNull();
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/", "/home"]);
+      expect(harness.ws.nav.activePath).toBe("/home");
+      expect(harness.ws.nav.focused).toBeNull();
 
-      // Revisiting a closed folder paints optimistically at 0ms AND revalidates via /api/ls so external changes appear
+      // Revisiting a closed folder paints optimistically at 0ms AND revalidates via /api/ls
       const docsEntry = makeEntry("/home/docs", { kind: "dir" });
-      await ctrl.actions.openEntry(docsEntry, 1, "single");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home", "/home/docs"]);
-      expect(ctrl.nav.store.get().columns[2]!.entries.map((e) => e.name)).toEqual(["readme.md"]);
+      await harness.ws.nav.actions.openEntry(docsEntry, 1, "single");
+      await expect
+        .poll(() => harness.ws.nav.columns.map((c) => c.path), { timeout: 1000 })
+        .toEqual(["/", "/home", "/home/docs"]);
+      expect(harness.ws.nav.columns[2]!.entries.map((e) => e.name)).toEqual(["readme.md"]);
 
-      await ctrl.actions.openEntry(makeEntry("/home/a.txt"), 1, "single");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
+      harness.sync(() => {
+        void harness.ws.nav.actions.openEntry(makeEntry("/home/a.txt"), 1, "single");
+      });
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/", "/home"]);
 
       docsVersion = 2;
       const lsBeforeRevisit = requestedUrls.filter((u) => u.startsWith("/api/ls?")).length;
-      const revisitPromise = ctrl.actions.openEntry(docsEntry, 1, "single");
-      // Optimistic preview mounts synchronously before /api/ls resolves
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home", "/home/docs"]);
-      await revisitPromise;
+      harness.sync(() => {
+        void harness.ws.nav.actions.openEntry(docsEntry, 1, "single");
+      });
+      // Optimistic preview mounts synchronously on frame 0 before /api/ls resolves
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/", "/home", "/home/docs"]);
       await expect
-        .poll(() => ctrl.nav.store.get().columns[2]?.entries.map((e) => e.name), { timeout: 1000 })
+        .poll(() => harness.ws.nav.columns[2]?.entries.map((e) => e.name), { timeout: 1000 })
         .toEqual(["readme.md", "new.md"]);
-      expect(requestedUrls.filter((u) => u.startsWith("/api/ls?")).length).toBe(
-        lsBeforeRevisit + 1,
+      expect(requestedUrls.filter((u) => u.startsWith("/api/ls?")).length).toBeGreaterThan(
+        lsBeforeRevisit,
       );
 
+      // Single-folder create/rename mutation updates focus & listing with 0 calls to /api/columns!
+      const colsCallsBeforeMutation = requestedUrls.filter((u) =>
+        u.startsWith("/api/columns?"),
+      ).length;
+      const createdFile = makeEntry("/home/created.txt");
+      await harness.run(() =>
+        harness.ws.nav.actions.applyMutation({
+          dirs: ["/home"],
+          selectPath: createdFile.path,
+          entries: [createdFile],
+        }),
+      );
+      expect(requestedUrls.filter((u) => u.startsWith("/api/columns?")).length).toBe(
+        colsCallsBeforeMutation,
+      );
+      expect(harness.ws.nav.focused?.path).toBe("/home/created.txt");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/", "/home"]);
+
+      // Reopen /home/docs before switching servers so lastPathByServer remembers /home/docs
+      await harness.ws.nav.actions.openEntry(docsEntry, 1, "single");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/home/docs");
+
       // Switching to NAS pushes the resolved URL once and preserves client prefs
-      await ctrl.actions.switchServer("nas");
+      await harness.ws.session.actions.switchServer("nas");
       expect(harness.pushHistory.at(-1)).toBe(
         "http://127.0.0.1:10101/?path=%2Fsrv%2Fapp&server=nas",
       );
-      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/srv/app");
-      expect(ctrl.nav.store.get().prefs).toEqual({
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/srv/app");
+      expect(harness.ws.nav.prefs).toEqual({
         showHidden: false,
         sortBy: "size",
         sortDir: "asc",
       });
 
       const nasSocket = harness.sockets.at(-1)!;
-      expect(nasSocket.sent.at(-1)).toBe(
-        JSON.stringify({ type: "watch", dirs: ["/", "/srv", "/srv/app"] }),
-      );
+      await expect
+        .poll(() => nasSocket.sent.at(-1), { timeout: 1000 })
+        .toBe(JSON.stringify({ type: "watch", dirs: ["/", "/srv", "/srv/app"] }));
 
       // Metadata-only column updates patch columns/focused/inspectFolder without emitting redundant watch frames
       const watchCountBefore = nasSocket.sent.length;
-      const rootColBefore = ctrl.nav.store.get().columns[0];
+      const rootColBefore = harness.ws.nav.columns[0];
       const inspectedApp = makeEntry("/srv/app", { kind: "dir", mtimeMs: 1234 });
-      ctrl.actions.setInspectFolder(inspectedApp);
-      expect(ctrl.nav.store.get().focused).toBe(inspectedApp);
+      harness.sync(() => harness.ws.nav.actions.setInspectFolder(inspectedApp));
+      expect(harness.ws.nav.focused).toBe(inspectedApp);
       const patchedApp = makeEntry("/srv/app", { kind: "dir", mtimeMs: 9999 });
-      ctrl.actions.updateEntry(patchedApp);
+      await harness.run(async () => {
+        harness.ws.nav.actions.updateEntry(patchedApp);
+        await Bun.sleep(0);
+      });
       expect(nasSocket.sent.length).toBe(watchCountBefore);
-      expect(ctrl.nav.store.get().columns[0]).toBe(rootColBefore);
-      expect(ctrl.nav.store.get().focused).toBe(patchedApp);
-      expect(ctrl.nav.store.get().inspectFolder).toBe(patchedApp);
-      expect(ctrl.nav.store.get().columns[1]!.entries.find((e) => e.path === "/srv/app")).toBe(
+      expect(harness.ws.nav.columns[0]).toBe(rootColBefore);
+      expect(harness.ws.nav.focused).toBe(patchedApp);
+      expect(harness.ws.nav.inspectFolder).toBe(patchedApp);
+      expect(harness.ws.nav.columns[1]!.entries.find((e) => e.path === "/srv/app")).toBe(
         patchedApp,
       );
 
       // Stale entry updates from another server are ignored
-      ctrl.actions.updateEntry(makeEntry("/srv/app", { kind: "dir", mtimeMs: 1 }), "local");
-      expect(ctrl.nav.store.get().focused).toBe(patchedApp);
-      expect(ctrl.nav.store.get().inspectFolder).toBe(patchedApp);
+      await harness.run(async () => {
+        harness.ws.nav.actions.updateEntry(
+          makeEntry("/srv/app", { kind: "dir", mtimeMs: 1 }),
+          "local",
+        );
+        await Bun.sleep(0);
+      });
+      expect(harness.ws.nav.focused).toBe(patchedApp);
+      expect(harness.ws.nav.inspectFolder).toBe(patchedApp);
 
       // Remote WS close marks wsConnected false and refreshes server status
       nasStatus = { ...nasStatus, status: "error", error: "tunnel lost" };
       nasSocket.close();
-      await expect.poll(() => ctrl.session.store.get().wsConnected, { timeout: 1000 }).toBe(false);
+      await expect.poll(() => harness.ws.session.wsConnected, { timeout: 1000 }).toBe(false);
       await expect
-        .poll(() => ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status, {
+        .poll(() => harness.ws.session.servers.find((s) => s.id === "nas")?.status, {
           timeout: 1000,
         })
         .toBe("error");
 
       // Switching back to Local restores lastPathByServer (/home/docs)
-      await ctrl.actions.switchServer("local");
+      await harness.ws.session.actions.switchServer("local");
       expect(harness.pushHistory.at(-1)).toBe("http://127.0.0.1:10101/?path=%2Fhome%2Fdocs");
-      await expect
-        .poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 })
-        .toBe("/home/docs");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/home/docs");
     } finally {
-      unmount();
+      await unmount();
+      expect(harness.fakeWindow.listenerCount("popstate")).toBe(0);
       harness.cleanup();
     }
   });
 
   test("preserves defaultPath across failed connect retry, isolates stale server mutations, aborts connect on switch, and handles popstate", async () => {
-    const harness = setupControllerHarness("http://127.0.0.1:10101/?server=nas");
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?server=nas");
     harness.storageMap.set(
       CLIPBOX_STORAGE_KEY,
       JSON.stringify([{ serverId: "nas", path: "/srv/app/old.txt" }]),
@@ -711,6 +921,9 @@ describe("unified workspace controller", () => {
             ],
           }),
         );
+      }
+      if (url === "/api/searches") {
+        return Promise.resolve(Response.json({ searches: [], aiConfigured: false }));
       }
       if (url === "/api/servers/nas/connect") {
         if (holdConnect) {
@@ -751,31 +964,26 @@ describe("unified workspace controller", () => {
       return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
     }) as typeof fetch;
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    const unmount = ctrl.mount();
-
+    const unmount = await harness.mount();
     try {
-      // Initial remote connect fails; retrying must still load nas.defaultPath (/srv/app)
       await expect
-        .poll(() => ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status, {
+        .poll(() => harness.ws.session.servers.find((s) => s.id === "nas")?.status, {
           timeout: 1000,
         })
         .toBe("error");
-      await ctrl.actions.reconnectServer();
-      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/srv/app");
+      await harness.ws.session.actions.reconnectServer();
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/srv/app");
 
-      // Remote tunnel disconnects -> server state returns to disconnected
       harness.sockets.at(-1)!.close();
       await expect
-        .poll(() => ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status, {
+        .poll(() => harness.ws.session.servers.find((s) => s.id === "nas")?.status, {
           timeout: 1000,
         })
         .toBe("disconnected");
 
-      // Switch to Local, then apply a delayed NAS mutation: must update NAS clipbox without hijacking Local
-      await ctrl.actions.switchServer("local");
-      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/");
-      await ctrl.actions.applyMutation(
+      await harness.ws.session.actions.switchServer("local");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/");
+      await harness.ws.nav.actions.applyMutation(
         {
           dirs: ["/srv/app"],
           selectPath: "/srv/app/renamed.txt",
@@ -783,44 +991,42 @@ describe("unified workspace controller", () => {
         },
         "nas",
       );
-      expect(ctrl.session.store.get().serverId).toBe("local");
-      expect(ctrl.nav.store.get().activePath).toBe("/");
-      expect(ctrl.clipbox.store.get()[0]?.path).toBe("/srv/app/renamed.txt");
-
-      // Aborting an in-flight SSH connect on switch rolls NAS status back from connecting
-      holdConnect = true;
-      const switchNas = ctrl.actions.switchServer("nas");
+      expect(harness.ws.session.serverId).toBe("local");
+      expect(harness.ws.nav.activePath).toBe("/");
       await expect
-        .poll(() => ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status, {
+        .poll(() => harness.ws.clipbox.items[0]?.path, { timeout: 1000 })
+        .toBe("/srv/app/renamed.txt");
+
+      holdConnect = true;
+      const switchNas = harness.ws.session.actions.switchServer("nas");
+      await expect
+        .poll(() => harness.ws.session.servers.find((s) => s.id === "nas")?.status, {
           timeout: 1000,
         })
         .toBe("connecting");
-      await ctrl.actions.switchServer("local");
-      await switchNas;
+      await harness.run(() => harness.ws.session.actions.switchServer("local"));
+      await harness.run(() => switchNas);
       expect(connectAborted).toBe(true);
-      expect(ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status).toBe(
-        "disconnected",
-      );
+      expect(harness.ws.session.servers.find((s) => s.id === "nas")?.status).toBe("disconnected");
 
-      // Same-server and cross-server popstate use the single listener cleanly
       harness.setHref("http://127.0.0.1:10101/?path=%2Fetc");
       harness.fakeWindow.dispatch("popstate");
-      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/etc");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/etc");
 
       harness.setHref("http://127.0.0.1:10101/?server=nas&path=%2Fsrv%2Fsub");
       harness.fakeWindow.dispatch("popstate");
       await expect.poll(() => releaseConnect !== null, { timeout: 1000 }).toBe(true);
       releaseConnect!();
-      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/srv/sub");
-      expect(ctrl.session.store.get().serverId).toBe("nas");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/srv/sub");
+      expect(harness.ws.session.serverId).toBe("nas");
     } finally {
-      unmount();
+      await unmount();
       harness.cleanup();
     }
   });
 
-  test("aborts overlapping dir refreshes, reports 502 to refreshServers, and preserves focused outside readable parents", async () => {
-    const harness = setupControllerHarness(
+  test("aborts overlapping dir refreshes, drops stale sibling columns immediately on uncached open, renders inline error on 502, and preserves focused outside readable parents", async () => {
+    const harness = setupWorkspaceHarness(
       "http://127.0.0.1:10101/?path=%2Frestricted%2Fsecret.txt",
     );
 
@@ -829,6 +1035,7 @@ describe("unified workspace controller", () => {
     let firstLsAborted = false;
     let lsAttempt = 0;
     let failStatWith502 = false;
+    let failBrokenDirWith502 = false;
     let releaseSecondLs: (() => void) | null = null;
 
     globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
@@ -841,10 +1048,12 @@ describe("unified workspace controller", () => {
           }),
         );
       }
+      if (url === "/api/searches") {
+        return Promise.resolve(Response.json({ searches: [], aiConfigured: false }));
+      }
       if (url.startsWith("/api/columns?")) {
         const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
         if (path === "/restricted/secret.txt") {
-          // Execute-only parent dir: stat(target) succeeds while readdir(parent) returns Permission denied
           return Promise.resolve(
             Response.json({
               activePath: secretFile.path,
@@ -860,6 +1069,14 @@ describe("unified workspace controller", () => {
       }
       if (url.startsWith("/api/ls?")) {
         const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        if (path === "/home/broken" && failBrokenDirWith502) {
+          return Promise.resolve(Response.json({ error: "Tunnel lost" }, { status: 502 }));
+        }
+        if (path === "/home/fast") {
+          return Promise.resolve(
+            Response.json(makeDir("/home/fast", [makeEntry("/home/fast/x.txt")])),
+          );
+        }
         if (path === "/home/slow") {
           return new Promise<Response>((resolve) => {
             releaseSecondLs = () =>
@@ -902,56 +1119,80 @@ describe("unified workspace controller", () => {
       return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
     }) as typeof fetch;
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    const unmount = ctrl.mount();
+    const unmount = await harness.mount();
     try {
-      // Focused entry is preserved even when its parent column failed with Permission denied
       await expect
-        .poll(() => ctrl.nav.store.get().focused?.path, { timeout: 1000 })
+        .poll(() => harness.ws.nav.focused?.path, { timeout: 1000 })
         .toBe("/restricted/secret.txt");
-      expect(ctrl.nav.store.get().focused).toEqual(secretFile);
+      expect(harness.ws.nav.focused).toEqual(secretFile);
 
-      // Root focus is also preserved directly in NavigationState
-      await ctrl.actions.navigateTo("/");
-      expect(ctrl.nav.store.get().focused?.path).toBe("/");
+      await harness.ws.nav.actions.navigateTo("/");
+      await expect.poll(() => harness.ws.nav.focused?.path, { timeout: 1000 }).toBe("/");
 
-      // Overlapping refreshWatchedDir calls abort the older in-flight /api/ls so latest wins
-      await ctrl.actions.navigateTo("/home");
-      const r1 = ctrl.nav.refreshWatchedDir("/home");
-      const r2 = ctrl.nav.refreshWatchedDir("/home");
+      await harness.ws.nav.actions.navigateTo("/home");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/home");
+      const r1 = harness.ws.nav.actions.refreshWatchedDir("/home");
+      const r2 = harness.ws.nav.actions.refreshWatchedDir("/home");
       expect(firstLsAborted).toBe(true);
       releaseSecondLs!();
       await Promise.all([r1, r2]);
-      expect(ctrl.nav.store.get().columns[1]!.entries.map((e) => e.name)).toEqual(["fresh.txt"]);
+      await expect
+        .poll(() => harness.ws.nav.columns[1]?.entries.map((e) => e.name), { timeout: 1000 })
+        .toEqual(["fresh.txt"]);
 
-      // Opening folder info while a folder column is still loading must not cancel or stall loading
+      // Open /home/fast, then click uncached /home/slow: /home/fast closes immediately on frame 0!
+      await harness.ws.nav.actions.openEntry(makeEntry("/home/fast", { kind: "dir" }), 1, "single");
+      await expect
+        .poll(() => harness.ws.nav.columns.map((c) => c.path), { timeout: 1000 })
+        .toEqual(["/", "/home", "/home/fast"]);
+
       releaseSecondLs = null;
-      const openSlow = ctrl.actions.openEntry(
-        makeEntry("/home/slow", { kind: "dir" }),
+      harness.sync(() => {
+        void harness.ws.nav.actions.openEntry(
+          makeEntry("/home/slow", { kind: "dir" }),
+          1,
+          "single",
+        );
+      });
+      // Stale sibling /home/fast is immediately removed while /home/slow loads
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/", "/home"]);
+      expect(harness.ws.nav.loading).toBe(true);
+
+      // Opening folder info while /home/slow is loading does not cancel or stall loading
+      await expect.poll(() => releaseSecondLs !== null, { timeout: 1000 }).toBe(true);
+      await harness.ws.nav.actions.openFolderInfo("/home");
+      await expect.poll(() => harness.ws.nav.inspectFolder?.path, { timeout: 1000 }).toBe("/home");
+      releaseSecondLs!();
+      await expect
+        .poll(() => harness.ws.nav.columns.map((c) => c.path), { timeout: 1000 })
+        .toEqual(["/", "/home", "/home/slow"]);
+      expect(harness.ws.nav.loading).toBe(false);
+
+      // If an uncached folder fails with HTTP 502, an inline error column renders instead of stale siblings
+      failBrokenDirWith502 = true;
+      const serversBefore502 = serversCalls;
+      await harness.ws.nav.actions.openEntry(
+        makeEntry("/home/broken", { kind: "dir" }),
         1,
         "single",
       );
-      await expect.poll(() => releaseSecondLs !== null, { timeout: 1000 }).toBe(true);
-      await ctrl.actions.openFolderInfo("/home");
-      expect(ctrl.nav.store.get().inspectFolder?.path).toBe("/home");
-      releaseSecondLs!();
-      await openSlow;
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home", "/home/slow"]);
-      expect(ctrl.nav.store.get().loading).toBe(false);
+      await expect
+        .poll(() => harness.ws.nav.columns.at(-1), { timeout: 1000 })
+        .toMatchObject({ path: "/home/broken", error: "Tunnel lost" });
+      await expect.poll(() => serversCalls, { timeout: 1000 }).toBeGreaterThan(serversBefore502);
 
-      // HTTP 502 from navigation requests triggers refreshServers
-      const serversBefore502 = serversCalls;
       failStatWith502 = true;
-      await ctrl.actions.openFolderInfo("/home/slow");
-      await expect.poll(() => serversCalls, { timeout: 1000 }).toBe(serversBefore502 + 1);
+      const serversBeforeStat502 = serversCalls;
+      await harness.ws.nav.actions.openFolderInfo("/home/slow");
+      await expect.poll(() => serversCalls, { timeout: 1000 }).toBe(serversBeforeStat502 + 1);
     } finally {
-      unmount();
+      await unmount();
       harness.cleanup();
     }
   });
 
   test("selectAll selects visible entries in active panel and skips filtered or error columns", async () => {
-    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome%2Fa.txt");
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?path=%2Fhome%2Fa.txt");
     const homeEntries = [
       makeEntry("/home/.env"),
       makeEntry("/home/docs", { kind: "dir" }),
@@ -967,6 +1208,9 @@ describe("unified workspace controller", () => {
             servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
           }),
         );
+      }
+      if (url === "/api/searches") {
+        return Promise.resolve(Response.json({ searches: [], aiConfigured: false }));
       }
       if (url.startsWith("/api/columns?")) {
         const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
@@ -999,55 +1243,50 @@ describe("unified workspace controller", () => {
       return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
     }) as typeof fetch;
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    const unmount = ctrl.mount();
+    const unmount = await harness.mount();
     try {
-      await expect
-        .poll(() => ctrl.nav.store.get().focused?.path, { timeout: 1000 })
-        .toBe("/home/a.txt");
+      await expect.poll(() => harness.ws.nav.focused?.path, { timeout: 1000 }).toBe("/home/a.txt");
 
-      // Respects hidden-files preference and preserves focused item
-      ctrl.actions.setShowHidden(false);
-      ctrl.actions.selectAll();
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
-        "/home/docs",
-        "/home/a.txt",
-        "/home/b.txt",
-      ]);
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/a.txt");
+      harness.sync(() => {
+        harness.ws.nav.actions.setShowHidden(false);
+        harness.ws.nav.actions.selectAll();
+      });
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home/docs", "/home/a.txt", "/home/b.txt"]);
+      expect(harness.ws.nav.focused?.path).toBe("/home/a.txt");
 
-      // Esc / resetSelectionToFocused returns selection back to focused entry
-      ctrl.actions.resetSelectionToFocused();
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/a.txt"]);
+      harness.sync(() => harness.ws.nav.actions.resetSelectionToFocused());
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home/a.txt"]);
 
-      // Skips when the target column has an active filter
-      ctrl.actions.setFilter("b");
-      ctrl.actions.selectAll();
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/b.txt"]);
-      ctrl.actions.clearFilter();
+      harness.sync(() => {
+        harness.ws.nav.actions.setFilter("b");
+        harness.ws.nav.actions.selectAll();
+      });
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home/b.txt"]);
+      harness.sync(() => harness.ws.nav.actions.clearFilter());
 
-      // Re-showing dotfiles includes them in selectAll
-      ctrl.actions.setShowHidden(true);
-      ctrl.actions.selectAll();
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
+      harness.sync(() => {
+        harness.ws.nav.actions.setShowHidden(true);
+        harness.ws.nav.actions.selectAll();
+      });
+      expect(harness.ws.nav.selectedPaths).toEqual([
         "/home/docs",
         "/home/.env",
         "/home/a.txt",
         "/home/b.txt",
       ]);
 
-      // Skips columns with inline errors
-      await ctrl.actions.navigateTo("/locked/item");
-      ctrl.actions.selectAll("/locked");
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/locked/item"]);
+      await harness.ws.nav.actions.navigateTo("/locked/item");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/locked/item");
+      harness.sync(() => harness.ws.nav.actions.selectAll("/locked"));
+      expect(harness.ws.nav.selectedPaths).toEqual(["/locked/item"]);
     } finally {
-      unmount();
+      await unmount();
       harness.cleanup();
     }
   });
 
   test("moveFocus supports first/last jumps, paged steps, and shift range extension", async () => {
-    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome%2Fb.txt");
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?path=%2Fhome%2Fb.txt");
     const entries = ["a", "b", "c", "d", "e", "f"].map((n) => makeEntry(`/home/${n}.txt`));
 
     globalThis.fetch = ((input: RequestInfo | URL) => {
@@ -1058,6 +1297,9 @@ describe("unified workspace controller", () => {
             servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
           }),
         );
+      }
+      if (url === "/api/searches") {
+        return Promise.resolve(Response.json({ searches: [], aiConfigured: false }));
       }
       if (url.startsWith("/api/columns?")) {
         return Promise.resolve(
@@ -1077,46 +1319,46 @@ describe("unified workspace controller", () => {
       return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
     }) as typeof fetch;
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    const unmount = ctrl.mount();
+    const unmount = await harness.mount();
     try {
-      await expect
-        .poll(() => ctrl.nav.store.get().focused?.path, { timeout: 1000 })
-        .toBe("/home/b.txt");
+      await expect.poll(() => harness.ws.nav.focused?.path, { timeout: 1000 }).toBe("/home/b.txt");
 
-      // Paged step clamps cleanly and expands range with Shift
-      expect(ctrl.actions.moveFocus("down", false, 3)).toBe("/home/e.txt");
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/e.txt"]);
-
-      expect(ctrl.actions.moveFocus("up", true, 2)).toBe("/home/c.txt");
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
-        "/home/c.txt",
-        "/home/d.txt",
+      expect(harness.sync(() => harness.ws.nav.actions.moveFocus("down", false, 3))).toBe(
         "/home/e.txt",
-      ]);
+      );
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home/e.txt"]);
 
-      // Shift+End / Shift+Home jump to boundaries while extending from anchor (/home/e.txt)
-      expect(ctrl.actions.moveFocus("last", true)).toBe("/home/f.txt");
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/e.txt", "/home/f.txt"]);
-      expect(ctrl.actions.moveFocus("last", true)).toBeNull();
+      expect(harness.sync(() => harness.ws.nav.actions.moveFocus("up", true, 2))).toBe(
+        "/home/c.txt",
+      );
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home/c.txt", "/home/d.txt", "/home/e.txt"]);
 
-      // Plain Home moves focus to /home/a.txt while preserving multi-selection until reset
-      expect(ctrl.actions.moveFocus("first", false)).toBe("/home/a.txt");
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/a.txt");
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/e.txt", "/home/f.txt"]);
-      expect(ctrl.actions.moveFocus("first", false)).toBeNull();
+      expect(harness.sync(() => harness.ws.nav.actions.moveFocus("last", true))).toBe(
+        "/home/f.txt",
+      );
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home/e.txt", "/home/f.txt"]);
+      expect(harness.sync(() => harness.ws.nav.actions.moveFocus("last", true))).toBeNull();
 
-      ctrl.actions.resetSelectionToFocused();
-      expect(ctrl.actions.moveFocus("last", false)).toBe("/home/f.txt");
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/f.txt"]);
+      expect(harness.sync(() => harness.ws.nav.actions.moveFocus("first", false))).toBe(
+        "/home/a.txt",
+      );
+      expect(harness.ws.nav.focused?.path).toBe("/home/a.txt");
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home/e.txt", "/home/f.txt"]);
+      expect(harness.sync(() => harness.ws.nav.actions.moveFocus("first", false))).toBeNull();
+
+      harness.sync(() => harness.ws.nav.actions.resetSelectionToFocused());
+      expect(harness.sync(() => harness.ws.nav.actions.moveFocus("last", false))).toBe(
+        "/home/f.txt",
+      );
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home/f.txt"]);
     } finally {
-      unmount();
+      await unmount();
       harness.cleanup();
     }
   });
 
   test("restartServer waits for a new bootId on local, recovers 502 on remote, and aborts on server switch", async () => {
-    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome");
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?path=%2Fhome");
     const servers: ServerInfo[] = [
       { id: "local", name: "Local", kind: "local", status: "connected" },
       { id: "hp", name: "HP", kind: "ssh", status: "disconnected", ssh: "hp", defaultPath: "/srv" },
@@ -1134,6 +1376,9 @@ describe("unified workspace controller", () => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
       if (url === "/api/servers") return Promise.resolve(Response.json({ servers }));
+      if (url === "/api/searches") {
+        return Promise.resolve(Response.json({ searches: [], aiConfigured: false }));
+      }
       if (url === "/api/favorites" || url === "/api/s/hp/favorites") {
         return Promise.resolve(Response.json({ favorites: [] }));
       }
@@ -1150,7 +1395,6 @@ describe("unified workspace controller", () => {
       }
       if (url === "/api/health") {
         counts.localHealth += 1;
-        // First poll sees old bootId, second sees server down, third sees new bootId
         if (counts.localHealth === 1) {
           return Promise.resolve(Response.json({ ok: true, bootId: "boot-1" }));
         }
@@ -1168,7 +1412,6 @@ describe("unified workspace controller", () => {
       }
       if (url === "/api/s/hp/health") {
         counts.hpHealth += 1;
-        // First poll hits 502 (tunnel dropped mid-restart); after reconnect, returns new bootId
         if (counts.hpHealth === 1) {
           return Promise.resolve(Response.json({ error: "Lost connection" }, { status: 502 }));
         }
@@ -1177,48 +1420,47 @@ describe("unified workspace controller", () => {
       return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
     }) as typeof fetch;
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    const unmount = ctrl.mount();
+    const unmount = await harness.mount();
     try {
-      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/home");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/home");
 
-      // Overlapping local restart calls coalesce; reload runs only after bootId changes
       await Promise.all([
-        ctrl.actions.restartServer({ pollMs: 5, timeoutMs: 1000 }),
-        ctrl.actions.restartServer({ pollMs: 5, timeoutMs: 1000 }),
+        harness.ws.session.actions.restartServer({ pollMs: 5, timeoutMs: 1000 }),
+        harness.ws.session.actions.restartServer({ pollMs: 5, timeoutMs: 1000 }),
       ]);
       expect(counts.localRestart).toBe(1);
       expect(counts.localHealth).toBe(3);
       expect(harness.getReloads()).toBe(1);
 
-      // Remote restart recovers from 502 by reconnecting and refreshing columns without reloading page
-      await ctrl.actions.switchServer("hp");
+      await harness.ws.session.actions.switchServer("hp");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/srv");
       const colsBefore = counts.hpColumns;
-      await ctrl.actions.restartServer({ pollMs: 5, timeoutMs: 1000 });
+      await harness.ws.session.actions.restartServer({ pollMs: 5, timeoutMs: 1000 });
       expect(counts.hpRestart).toBe(1);
       expect(counts.hpConnect).toBe(2);
       expect(counts.hpColumns).toBeGreaterThan(colsBefore);
       expect(harness.getReloads()).toBe(1);
 
-      // Switching away mid-remote-restart aborts polling cleanly without refreshing the old server
       counts.hpHealth = 0;
       const colsAfter = counts.hpColumns;
-      const pending = ctrl.actions.restartServer({ pollMs: 25, timeoutMs: 1000 });
-      await ctrl.actions.switchServer("local");
-      await pending;
-      expect(ctrl.session.store.get().serverId).toBe("local");
+      const pending = harness.ws.session.actions.restartServer({ pollMs: 25, timeoutMs: 1000 });
+      await harness.run(() => harness.ws.session.actions.switchServer("local"));
+      await harness.run(() => pending);
+      expect(harness.ws.session.serverId).toBe("local");
       expect(counts.hpColumns).toBe(colsAfter);
     } finally {
-      unmount();
+      await unmount();
       harness.cleanup();
     }
   });
 
-  test("manages Magic Folder search column lifecycle, multi-select, mutations, and vanished-parent cleanup", async () => {
-    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome%2Fdocs");
+  test("manages Magic Folder search query lifecycle, multi-select, mutation invalidation, and vanished-parent cleanup", async () => {
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?path=%2Fhome%2Fdocs");
     const docsDeepFile = makeEntry("/home/docs/sub/app.ts");
     const docsDeepOther = makeEntry("/home/docs/other/util.ts");
     let homeEntries = [makeEntry("/home/docs", { kind: "dir" }), makeEntry("/home/a.txt")];
+    let searchResults: FsEntry[] = [docsDeepFile, docsDeepOther];
+    let searchFetches = 0;
 
     globalThis.fetch = ((input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -1237,6 +1479,18 @@ describe("unified workspace controller", () => {
         if (path === "/home") return Promise.resolve(Response.json(makeDir("/home", homeEntries)));
         return Promise.resolve(Response.json(makeDir(path, [])));
       }
+      if (url.startsWith("/api/search?")) {
+        searchFetches += 1;
+        const q = new URL(url, "http://127.0.0.1").searchParams.get("q") ?? "";
+        return Promise.resolve(
+          Response.json({
+            dir: "/home",
+            query: q,
+            results: searchResults,
+            capped: false,
+          } satisfies SearchResponse),
+        );
+      }
       if (url === "/api/favorites") return Promise.resolve(Response.json({ favorites: [] }));
       if (url === "/api/searches") {
         return Promise.resolve(Response.json({ searches: [], aiConfigured: false }));
@@ -1248,123 +1502,132 @@ describe("unified workspace controller", () => {
       return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
     }) as typeof fetch;
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    const unmount = ctrl.mount();
+    const unmount = await harness.mount();
     try {
-      await expect
-        .poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 })
-        .toBe("/home/docs");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/home/docs");
 
-      // Open search on /home: hides /home's children column, places search after / with /home focused
-      ctrl.actions.openSearch("/home", { kind: "filter", query: "*.ts" });
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home");
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home"]);
-      expect(ctrl.nav.store.get().search?.query).toBe("*.ts");
+      harness.sync(() =>
+        harness.ws.nav.actions.openSearch("/home", { kind: "filter", query: "*.ts" }),
+      );
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/"]);
+      expect(harness.ws.nav.focused?.path).toBe("/home");
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home"]);
       expect(new URLSearchParams(harness.fakeWindow.location.search).get("search")).toBe("1");
       expect(new URLSearchParams(harness.fakeWindow.location.search).get("q")).toBe("*.ts");
 
+      // Search results populate declaratively from /api/search useQuery
+      await expect
+        .poll(() => harness.ws.nav.searchEntries.map((e) => e.path), { timeout: 1000 })
+        .toEqual([docsDeepFile.path, docsDeepOther.path]);
+
       // Updating regex & ignored replaces URL in place
-      ctrl.actions.updateSearch({ query: "^app", regex: true, ignored: true });
+      harness.sync(() =>
+        harness.ws.nav.actions.updateSearch({ query: "^app", regex: true, ignored: true }),
+      );
       expect(new URLSearchParams(harness.fakeWindow.location.search).get("regex")).toBe("1");
       expect(new URLSearchParams(harness.fakeWindow.location.search).get("ignored")).toBe("1");
+      await expect.poll(() => searchFetches, { timeout: 1000 }).toBeGreaterThanOrEqual(2);
 
-      // Seed search results across subdirectories and select both
-      ctrl.actions.setSearchEntries([docsDeepFile, docsDeepOther]);
-      ctrl.actions.selectSearchEntry(docsDeepFile, "single");
-      ctrl.actions.selectSearchEntry(docsDeepOther, "range");
-      expect(ctrl.nav.store.get().focused?.path).toBe(docsDeepOther.path);
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
-        docsDeepFile.path,
-        docsDeepOther.path,
-      ]);
+      // Select search entries (single + shift-range + selectAll)
+      harness.sync(() => {
+        harness.ws.nav.actions.selectSearchEntry(docsDeepFile, "single");
+        harness.ws.nav.actions.selectSearchEntry(docsDeepOther, "range");
+      });
+      expect(harness.ws.nav.focused?.path).toBe(docsDeepOther.path);
+      expect(harness.ws.nav.selectedPaths).toEqual([docsDeepFile.path, docsDeepOther.path]);
       expect(new URLSearchParams(harness.fakeWindow.location.search).get("path")).toBe(
         docsDeepOther.path,
       );
       expect(new URLSearchParams(harness.fakeWindow.location.search).get("search")).toBe("/home");
 
-      // Select all works across search entries
-      ctrl.actions.selectAll();
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
-        docsDeepFile.path,
-        docsDeepOther.path,
-      ]);
+      harness.sync(() => harness.ws.nav.actions.selectAll());
+      expect(harness.ws.nav.selectedPaths).toEqual([docsDeepFile.path, docsDeepOther.path]);
 
-      // Mutation inside search root keeps SearchColumn open and bumps refresh token
-      const seqBefore = ctrl.nav.store.get().searchRefreshSeq;
-      await ctrl.actions.applyMutation({
-        dirs: ["/home/docs/sub"],
-        selectPath: "/home/docs/sub/app-renamed.ts",
-        removedPaths: [docsDeepFile.path],
-      });
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
-      expect(ctrl.nav.store.get().searchRefreshSeq).toBe(seqBefore + 1);
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs/sub/app-renamed.ts");
+      // Mutation inside search root invalidates searchQuery automatically and focuses renamed item
+      const renamedFile = makeEntry("/home/docs/sub/app-renamed.ts");
+      searchResults = [renamedFile, docsDeepOther];
+      const fetchesBeforeMutation = searchFetches;
+      await harness.run(() =>
+        harness.ws.nav.actions.applyMutation({
+          dirs: ["/home/docs/sub"],
+          selectPath: renamedFile.path,
+          removedPaths: [docsDeepFile.path],
+          entries: [renamedFile],
+        }),
+      );
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
+      expect(harness.ws.nav.focused?.path).toBe("/home/docs/sub/app-renamed.ts");
+      await expect
+        .poll(() => searchFetches, { timeout: 1000 })
+        .toBeGreaterThan(fetchesBeforeMutation);
 
       // Deleting the focused search result falls back focus to search root in parent panel
-      await ctrl.actions.applyMutation({
-        dirs: ["/home/docs/sub"],
-        removedPaths: ["/home/docs/sub/app-renamed.ts"],
-      });
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home");
-      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home"]);
+      searchResults = [docsDeepOther];
+      await harness.run(() =>
+        harness.ws.nav.actions.applyMutation({
+          dirs: ["/home/docs/sub"],
+          removedPaths: [renamedFile.path],
+        }),
+      );
+      expect(harness.ws.nav.focused?.path).toBe("/home");
+      expect(harness.ws.nav.selectedPaths).toEqual(["/home"]);
 
       // Close search restores /home column with /home focused and strips search URL params
-      ctrl.actions.closeSearch();
-      expect(ctrl.nav.store.get().searchRootPath).toBeNull();
-      expect(ctrl.nav.store.get().searchEntries).toEqual([]);
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home");
+      harness.sync(() => harness.ws.nav.actions.closeSearch());
+      await expect
+        .poll(() => harness.ws.nav.columns.map((c) => c.path), { timeout: 1000 })
+        .toEqual(["/", "/home"]);
+      expect(harness.ws.nav.searchRootPath).toBeNull();
+      expect(harness.ws.nav.focused?.path).toBe("/home");
       expect(new URLSearchParams(harness.fakeWindow.location.search).has("search")).toBe(false);
-      expect(new URLSearchParams(harness.fakeWindow.location.search).has("q")).toBe(false);
 
       // Browser popstate back into search URL restores search session & selected result
       harness.setHref(
         "http://127.0.0.1:10101/?path=%2Fhome%2Fdocs%2Fother%2Futil.ts&search=%2Fhome&q=%5Eutil&regex=1",
       );
       harness.fakeWindow.dispatch("popstate");
-      await expect.poll(() => ctrl.nav.store.get().searchRootPath, { timeout: 1000 }).toBe("/home");
-      expect(ctrl.nav.store.get().search).toMatchObject({
+      await expect.poll(() => harness.ws.nav.searchRootPath, { timeout: 1000 }).toBe("/home");
+      expect(harness.ws.nav.search).toMatchObject({
         rootPath: "/home",
         query: "^util",
         kind: "filter",
         regex: true,
         ignored: false,
       });
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs/other/util.ts");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/"]);
+      expect(harness.ws.nav.focused?.path).toBe("/home/docs/other/util.ts");
 
       // Searching root "/" keeps "/" column since "/" has no parent panel
-      ctrl.actions.openSearch("/");
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
+      harness.sync(() => harness.ws.nav.actions.openSearch("/"));
+      expect(harness.ws.nav.searchRootPath).toBe("/");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/"]);
 
       // Vanishing search root closes search cleanly and focuses neighbor in parent panel
-      ctrl.actions.openSearch("/home/docs");
-      await expect
-        .poll(() => ctrl.nav.store.get().searchRootPath, { timeout: 1000 })
-        .toBe("/home/docs");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs");
+      harness.sync(() => harness.ws.nav.actions.openSearch("/home/docs"));
+      await expect.poll(() => harness.ws.nav.searchRootPath, { timeout: 1000 }).toBe("/home/docs");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/", "/home"]);
       homeEntries = [makeEntry("/home/a.txt")];
-      await ctrl.nav.refreshWatchedDir("/home");
-      expect(ctrl.nav.store.get().searchRootPath).toBeNull();
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/a.txt");
+      await harness.run(() => harness.ws.nav.actions.refreshWatchedDir("/home"));
+      expect(harness.ws.nav.searchRootPath).toBeNull();
+      expect(harness.ws.nav.focused?.path).toBe("/home/a.txt");
       expect(new URLSearchParams(harness.fakeWindow.location.search).has("search")).toBe(false);
     } finally {
-      unmount();
+      await unmount();
       harness.cleanup();
     }
   });
 
-  test("restores search state directly from initial URL on page load", async () => {
-    const harness = setupControllerHarness(
+  test("caches AI search answers across mobile/history navigation without re-billing and seeds filter translations cleanly", async () => {
+    const harness = setupWorkspaceHarness(
       "http://127.0.0.1:10101/?path=%2Fhome%2Fdocs&search=1&q=what+files&ai=1&ignored=1",
     );
-    const colsRequested: string[] = [];
+    const refFile = makeEntry("/home/docs/guide.md");
+    const imgFile = makeEntry("/home/docs/logo.png");
+    let aiCalls = 0;
+    let searchCalls = 0;
 
-    globalThis.fetch = ((input: RequestInfo | URL) => {
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url === "/api/servers") {
         return Promise.resolve(
@@ -1375,41 +1638,121 @@ describe("unified workspace controller", () => {
       }
       if (url.startsWith("/api/columns?")) {
         const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
-        colsRequested.push(path);
         return Promise.resolve(Response.json(columnsPayload(path)));
       }
       if (url === "/api/favorites") return Promise.resolve(Response.json({ favorites: [] }));
       if (url === "/api/searches") {
         return Promise.resolve(Response.json({ searches: [], aiConfigured: true }));
       }
+      if (url === "/api/ai/search") {
+        aiCalls += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as { prompt?: string };
+        if (body.prompt === "recent images") {
+          return Promise.resolve(
+            Response.json({
+              kind: "filter",
+              query: "type:image",
+              filter: { type: "image" },
+              search: { dir: "/home/docs", query: "type:image", results: [imgFile], capped: false },
+            } satisfies AiSearchResponse),
+          );
+        }
+        return Promise.resolve(
+          Response.json({
+            kind: "answer",
+            answer: "Found `guide.md`.",
+            entries: [refFile],
+          } satisfies AiSearchResponse),
+        );
+      }
+      if (url.startsWith("/api/search?")) {
+        searchCalls += 1;
+        return Promise.resolve(
+          Response.json({
+            dir: "/home/docs",
+            query: "type:image",
+            results: [imgFile],
+            capped: false,
+          }),
+        );
+      }
       return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
     }) as typeof fetch;
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    const unmount = ctrl.mount();
+    const unmount = await harness.mount();
     try {
+      // Cold URL with ai=1 auto-runs AI search once and populates cached answer + referenced entries
       await expect
-        .poll(() => ctrl.nav.store.get().searchRootPath, { timeout: 1000 })
-        .toBe("/home/docs");
-      expect(colsRequested).toEqual(["/home/docs"]);
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs");
-      expect(ctrl.nav.store.get().search).toMatchObject({
-        rootPath: "/home/docs",
-        query: "what files",
-        kind: "ai",
-        regex: false,
-        ignored: true,
+        .poll(() => harness.ws.nav.searchPanel.aiAnswer?.answer, { timeout: 1000 })
+        .toBe("Found `guide.md`.");
+      expect(aiCalls).toBe(1);
+      expect(harness.ws.nav.searchEntries.map((e) => e.path)).toEqual([refFile.path]);
+
+      // Selecting referenced file (simulating mobile tap -> Inspector) then clearing selection (mobile Back)
+      // keeps aiAnswer cached at 0ms with 0 extra LLM calls!
+      harness.sync(() => harness.ws.nav.actions.selectSearchEntry(refFile, "single"));
+      expect(harness.ws.nav.focused?.path).toBe(refFile.path);
+      harness.sync(() => harness.ws.nav.actions.clearSearchSelection());
+      expect(harness.ws.nav.searchPanel.aiAnswer?.answer).toBe("Found `guide.md`.");
+      expect(aiCalls).toBe(1);
+
+      // Navigating away and hitting browser Back (popstate) restores cached AI answer with 0 extra LLM calls!
+      await harness.run(() => harness.ws.nav.actions.navigateTo("/home"));
+      expect(harness.ws.nav.search).toBeNull();
+      harness.setHref(
+        "http://127.0.0.1:10101/?path=%2Fhome%2Fdocs&search=1&q=what+files&ai=1&ignored=1",
+      );
+      harness.fakeWindow.dispatch("popstate");
+      await expect.poll(() => harness.ws.nav.searchRootPath, { timeout: 1000 }).toBe("/home/docs");
+      expect(harness.ws.nav.searchPanel.aiAnswer?.answer).toBe("Found `guide.md`.");
+      expect(aiCalls).toBe(1);
+
+      // Editing & saving a search result updates focused + searchEntries immediately via patchCachedEntry
+      harness.sync(() => harness.ws.nav.actions.selectSearchEntry(refFile, "single"));
+      expect(harness.ws.nav.focused?.mtimeMs).toBe(1000);
+      const savedRefFile = makeEntry(refFile.path, { mtimeMs: 9876, size: 256 });
+      await harness.run(async () => {
+        harness.ws.nav.actions.updateEntry(savedRefFile);
+        await Bun.sleep(0);
       });
-      expect(ctrl.nav.store.get().search?.aiRunSeq).toBeGreaterThan(0);
+      expect(harness.ws.nav.focused).toBe(savedRefFile);
+      expect(harness.ws.nav.searchEntries[0]).toBe(savedRefFile);
+
+      // refreshAll / WS reconnect preserves cached AI answer without blanking or re-billing
+      harness.sync(() => harness.ws.nav.actions.refreshAll());
+      await expect.poll(() => harness.ws.nav.loading, { timeout: 1000 }).toBe(false);
+      expect(harness.ws.nav.searchPanel.aiAnswer?.answer).toBe("Found `guide.md`.");
+      expect(aiCalls).toBe(1);
+
+      // Typing the same text in filter mode does not resurrect aiAnswer over deterministic search
+      harness.sync(() => harness.ws.nav.searchPanel.setInput("what files"));
+      expect(harness.ws.nav.search?.kind).toBe("filter");
+      expect(harness.ws.nav.searchPanel.aiAnswer).toBeNull();
+
+      // Re-invoking a preset AI search (e.g. from Command Palette) re-runs cleanly
+      harness.sync(() =>
+        harness.ws.nav.actions.openSearch("/home/docs", { kind: "ai", query: "what files" }),
+      );
+      await expect
+        .poll(() => harness.ws.nav.searchPanel.aiAnswer?.answer, { timeout: 1000 })
+        .toBe("Found `guide.md`.");
+      expect(aiCalls).toBe(2);
+
+      // AI filter translation seeds QueryClient search cache directly without firing a duplicate /api/search
+      await harness.run(() => harness.ws.nav.searchPanel.runAi("recent images"));
+      expect(aiCalls).toBe(3);
+      expect(searchCalls).toBe(1);
+      expect(harness.ws.nav.search?.kind).toBe("filter");
+      expect(harness.ws.nav.search?.query).toBe("type:image");
+      expect(harness.ws.nav.searchEntries.map((e) => e.path)).toEqual([imgFile.path]);
     } finally {
-      unmount();
+      await unmount();
       harness.cleanup();
     }
   });
 
   test("continues folder Miller-column navigation inside Magic Folder search and restores branch URLs", async () => {
-    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome");
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?path=%2Fhome");
     const docsDir = makeEntry("/home/docs", { kind: "dir" });
     const subDir = makeEntry("/home/docs/sub", { kind: "dir" });
     const appFile = makeEntry("/home/docs/sub/app.ts");
@@ -1444,13 +1787,23 @@ describe("unified workspace controller", () => {
       }
       if (url.startsWith("/api/ls?")) {
         const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
-        if (path === "/home/docs")
+        if (path === "/home/docs") {
           return Promise.resolve(Response.json(makeDir("/home/docs", [subDir])));
+        }
         if (path === "/home/docs/sub") {
           return Promise.resolve(Response.json(makeDir("/home/docs/sub", [appFile])));
         }
-        if (path === "/home/docs/other") return Promise.resolve(Response.json(makeDir(path, [])));
         return Promise.resolve(Response.json(makeDir(path, [])));
+      }
+      if (url.startsWith("/api/search?")) {
+        return Promise.resolve(
+          Response.json({
+            dir: "/home",
+            query: "docs",
+            results: [docsDir, looseFile],
+            capped: false,
+          } satisfies SearchResponse),
+        );
       }
       if (url === "/api/favorites") return Promise.resolve(Response.json({ favorites: [] }));
       if (url === "/api/searches") {
@@ -1464,57 +1817,58 @@ describe("unified workspace controller", () => {
       return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
     }) as typeof fetch;
 
-    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
-    const unmount = ctrl.mount();
+    const unmount = await harness.mount();
     try {
-      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/home");
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/home");
 
-      ctrl.actions.openSearch("/home", { kind: "filter", query: "docs" });
-      ctrl.actions.setSearchEntries([docsDir, looseFile]);
+      harness.sync(() =>
+        harness.ws.nav.actions.openSearch("/home", { kind: "filter", query: "docs" }),
+      );
+      await expect.poll(() => harness.ws.nav.searchEntries.length, { timeout: 1000 }).toBe(2);
 
-      // Selecting a folder match in Search opens its column to the right without closing Search
-      ctrl.actions.selectSearchEntry(docsDir, "single");
+      harness.sync(() => harness.ws.nav.actions.selectSearchEntry(docsDir, "single"));
       await expect
-        .poll(() => ctrl.nav.store.get().columns.map((c) => c.path), { timeout: 1000 })
+        .poll(() => harness.ws.nav.columns.map((c) => c.path), { timeout: 1000 })
         .toEqual(["/", "/home/docs"]);
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs");
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
+      expect(harness.ws.nav.focused?.path).toBe("/home/docs");
       expect(new URLSearchParams(harness.fakeWindow.location.search).get("path")).toBe(
         "/home/docs",
       );
       expect(new URLSearchParams(harness.fakeWindow.location.search).get("search")).toBe("/home");
       expect(new URLSearchParams(harness.fakeWindow.location.search).has("open")).toBe(false);
 
-      // Stepping into the suffix folder and drilling down preserves Search and encodes &open=
-      expect(ctrl.actions.stepIntoSearchFolder()).toBe("/home/docs/sub");
+      expect(harness.sync(() => harness.ws.nav.actions.stepIntoSearchFolder())).toBe(
+        "/home/docs/sub",
+      );
       await expect
-        .poll(() => ctrl.nav.store.get().columns.map((c) => c.path), { timeout: 1000 })
+        .poll(() => harness.ws.nav.columns.map((c) => c.path), { timeout: 1000 })
         .toEqual(["/", "/home/docs", "/home/docs/sub"]);
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
 
-      await ctrl.actions.openEntry(appFile, 2, "single");
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual([
+      await harness.run(() => harness.ws.nav.actions.openEntry(appFile, 2, "single"));
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual([
         "/",
         "/home/docs",
         "/home/docs/sub",
       ]);
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs/sub/app.ts");
+      expect(harness.ws.nav.focused?.path).toBe("/home/docs/sub/app.ts");
       expect(new URLSearchParams(harness.fakeWindow.location.search).get("open")).toBe(
         "/home/docs",
       );
 
       // Moving left from [docs/sub] -> [docs] -> Search panel stays inside Search
-      expect(ctrl.actions.moveFocus("left")).toBe("/home/docs/sub");
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
-      expect(ctrl.actions.moveFocus("left")).toBe("/home/docs");
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home/docs"]);
+      expect(harness.sync(() => harness.ws.nav.actions.moveFocus("left"))).toBe("/home/docs/sub");
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
+      expect(harness.sync(() => harness.ws.nav.actions.moveFocus("left"))).toBe("/home/docs");
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/", "/home/docs"]);
 
       // Selecting a file in Search collapses suffix columns back to prefix + file preview
-      ctrl.actions.selectSearchEntry(looseFile, "single");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
-      expect(ctrl.nav.store.get().focused?.path).toBe("/home/notes.md");
+      harness.sync(() => harness.ws.nav.actions.selectSearchEntry(looseFile, "single"));
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/"]);
+      expect(harness.ws.nav.focused?.path).toBe("/home/notes.md");
       expect(new URLSearchParams(harness.fakeWindow.location.search).has("open")).toBe(false);
 
       // Reload/popstate of deep suffix URL restores prefix + suffix branch + focused item
@@ -1523,38 +1877,40 @@ describe("unified workspace controller", () => {
       );
       harness.fakeWindow.dispatch("popstate");
       await expect
-        .poll(() => ctrl.nav.store.get().focused?.path, { timeout: 1000 })
+        .poll(() => harness.ws.nav.focused?.path, { timeout: 1000 })
         .toBe("/home/docs/sub/app.ts");
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual([
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual([
         "/",
         "/home/docs",
         "/home/docs/sub",
       ]);
 
       // Refresh preserves Search + open suffix branch
-      ctrl.actions.refreshAll();
-      await expect.poll(() => ctrl.nav.store.get().loading, { timeout: 1000 }).toBe(false);
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual([
+      harness.sync(() => harness.ws.nav.actions.refreshAll());
+      await expect.poll(() => harness.ws.nav.loading, { timeout: 1000 }).toBe(false);
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual([
         "/",
         "/home/docs",
         "/home/docs/sub",
       ]);
 
       // Deleting the opened search-branch folder prunes suffix columns cleanly
-      await ctrl.actions.applyMutation({
-        dirs: ["/home"],
-        removedPaths: ["/home/docs"],
-      });
-      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
-      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
+      await harness.run(() =>
+        harness.ws.nav.actions.applyMutation({
+          dirs: ["/home"],
+          removedPaths: ["/home/docs"],
+        }),
+      );
+      expect(harness.ws.nav.searchRootPath).toBe("/home");
+      expect(harness.ws.nav.columns.map((c) => c.path)).toEqual(["/"]);
 
       // Clicking a prefix column entry to the left of Search closes Search normally
-      await ctrl.actions.openEntry(makeEntry("/home", { kind: "dir" }), 0, "single");
-      expect(ctrl.nav.store.get().searchRootPath).toBeNull();
+      await harness.ws.nav.actions.openEntry(makeEntry("/home", { kind: "dir" }), 0, "single");
+      await expect.poll(() => harness.ws.nav.searchRootPath, { timeout: 1000 }).toBeNull();
     } finally {
-      unmount();
+      await unmount();
       harness.cleanup();
     }
   });

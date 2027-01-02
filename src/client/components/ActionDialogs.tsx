@@ -28,7 +28,7 @@ async function runFormAction(
     return {
       message:
         action.kind === "mkdir" ? `Created folder ${created.name}` : `Created ${created.name}`,
-      result: { dirs: [action.dirPath], selectPath: created.path },
+      result: { dirs: [action.dirPath], selectPath: created.path, entries: [created] },
     };
   }
 
@@ -43,6 +43,7 @@ async function runFormAction(
       dirs: [parentDir(action.entry.path)],
       selectPath: updated.path,
       removedPaths: [action.entry.path],
+      entries: [updated],
     },
   };
 }

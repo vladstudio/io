@@ -29,7 +29,6 @@ import { ServerSelector } from "./components/ServerSelector";
 import { TopBar } from "./components/TopBar";
 import { getColumnFilter } from "./hooks/columnFilters";
 import { useActivities } from "./hooks/useActivities";
-import { getSearchPrefixEnd } from "./hooks/useNavigation";
 import { useWorkspace } from "./hooks/useWorkspace";
 import type { SelectMode } from "./store";
 import {
@@ -260,9 +259,11 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     loading,
     search,
     searchRootPath,
+    searchPrefixEnd,
+    searchNextColumnPath,
+    searchPanel,
     searchEntries,
     searchFocusSeq,
-    searchRefreshSeq,
   } = nav;
 
   const clipboxPaths = useMemo(
@@ -422,13 +423,6 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     navActions.closeSearch,
     navigateToPath,
   ]);
-
-  const searchPrefixEnd = useMemo(
-    () => getSearchPrefixEnd(columns, searchRootPath),
-    [columns, searchRootPath],
-  );
-  const searchNextColumnPath =
-    searchPrefixEnd >= 0 ? columns[searchPrefixEnd + 1]?.path : undefined;
 
   const activeColumn = columns[activeContext.colIdx];
   const nextColumnPath =
@@ -926,9 +920,8 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
 
   const searchNode = search ? (
     <SearchColumn
-      serverId={serverId}
       search={search}
-      showHidden={prefs.showHidden}
+      panel={searchPanel}
       nextColumnPath={searchNextColumnPath}
       focusedPath={focused?.path ?? null}
       selectedPaths={selectedPaths}
@@ -939,7 +932,6 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       savedSearches={searches.items}
       aiConfigured={searches.aiConfigured}
       focusSeq={searchFocusSeq}
-      refreshSeq={searchRefreshSeq}
       isMobile={isMobile}
       onClose={closeSearchPanel}
       onFocusParentColumn={() =>
@@ -952,15 +944,14 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         if (nextPath) pendingFocusPathRef.current = nextPath;
       }}
       onFocusInspector={focusInspector}
-      onUpdateSearch={navActions.updateSearch}
       onRunSaved={(saved) =>
         navActions.openSearch(search.rootPath, {
           kind: saved.kind,
           query: saved.query,
           ...(saved.regex && { regex: true }),
+          label: saved.name,
         })
       }
-      onResultsChange={navActions.setSearchEntries}
       onSelectEntry={navActions.selectSearchEntry}
       onSaveSearch={searchActions.saveSearch}
       onDeleteSearch={(id) => void searchActions.deleteSearch(id)}

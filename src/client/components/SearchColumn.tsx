@@ -35,33 +35,20 @@ import {
   createMenuHandle,
 } from "vui";
 import {
-  describeSearchFilter,
-  groupSearchEntriesByParent,
-  hasSearchCriteria,
   hasStructuredSearchFilters,
   parseSearchQuery,
-  searchFilterToParams,
-  validateSearchRegex,
   type SearchEntryGroup,
 } from "../../shared/search";
-import {
-  apiUrl,
-  isDirEntry,
-  type AiSearchResponse,
-  type FsEntry,
-  type SavedSearch,
-  type SearchResponse,
-} from "../../shared/types";
+import { isDirEntry, type FsEntry, type SavedSearch } from "../../shared/types";
+import { entryNameFromPath } from "../clipbox";
 import { renderCommandMenuItems, type Command } from "../commands";
 import { EntryIcon } from "../fileIcon";
-import { fetchJson, isAbortError, postJson } from "../hooks/useActivities";
-import type { SearchSession, SearchSessionPatch } from "../hooks/useNavigation";
+import type { SearchPanelState, SearchSession } from "../hooks/useWorkspace";
 import type { SelectMode } from "../store";
 
 interface SearchColumnProps {
-  serverId: string;
   search: SearchSession;
-  showHidden: boolean;
+  panel: SearchPanelState;
   nextColumnPath?: string;
   focusedPath: string | null;
   selectedPaths: string[];
@@ -72,18 +59,12 @@ interface SearchColumnProps {
   savedSearches: readonly SavedSearch[];
   aiConfigured: boolean;
   focusSeq: number;
-  refreshSeq: number;
   isMobile?: boolean;
   onClose: () => void;
   onFocusParentColumn?: () => void;
   onStepIntoFolder?: (entry: FsEntry) => void;
   onFocusInspector?: () => void;
-  onUpdateSearch: (
-    patch: SearchSessionPatch,
-    opts?: { replaceUrl?: boolean; clearSelection?: boolean },
-  ) => void;
   onRunSaved: (saved: SavedSearch) => void;
-  onResultsChange: (entries: FsEntry[]) => void;
   onSelectEntry: (entry: FsEntry, mode: SelectMode) => void;
   onSaveSearch: (input: {
     name: string;
@@ -93,12 +74,6 @@ interface SearchColumnProps {
   }) => Promise<boolean>;
   onDeleteSearch: (id: string) => void;
   entryCommands: (entries: FsEntry[]) => Command[];
-}
-
-function folderTitle(path: string): string {
-  if (path === "/") return "/";
-  const idx = path.lastIndexOf("/");
-  return idx === -1 ? path : path.slice(idx + 1) || "/";
 }
 
 function looksLikeNaturalLanguage(raw: string): boolean {
@@ -241,9 +216,8 @@ function SearchResultRow({
 }
 
 export const SearchColumn = ({
-  serverId,
   search,
-  showHidden,
+  panel,
   nextColumnPath,
   focusedPath,
   selectedPaths,
@@ -254,87 +228,51 @@ export const SearchColumn = ({
   savedSearches,
   aiConfigured,
   focusSeq,
-  refreshSeq,
   isMobile = false,
   onClose,
   onFocusParentColumn,
   onStepIntoFolder,
   onFocusInspector,
-  onUpdateSearch,
   onRunSaved,
-  onResultsChange,
   onSelectEntry,
   onSaveSearch,
   onDeleteSearch,
   entryCommands,
 }: SearchColumnProps) => {
+  const { rootPath, query: input, regex: useRegex, ignored: includeIgnored } = search;
   const {
-    rootPath,
-    query: input,
-    kind: searchKind,
-    regex: useRegex,
-    ignored: includeIgnored,
-    aiRunSeq,
-  } = search;
-  const [searchData, setSearchData] = useState<SearchResponse | null>(null);
-  const [aiAnswer, setAiAnswer] = useState<{
-    prompt: string;
-    answer: string;
-    entries: FsEntry[];
-  } | null>(null);
-  const [searching, setSearching] = useState(false);
-  const [aiLoading, setAiLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+    groupedEntries,
+    displayedEntries,
+    totalResults,
+    capped,
+    searching,
+    aiLoading,
+    aiAnswer,
+    error,
+    regexError,
+    filterDescription,
+    hasCriteria,
+    canSave,
+    promptLabel,
+    suggestedLabel,
+  } = panel;
+
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveName, setSaveName] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [promptLabel, setPromptLabel] = useState<{ text: string; ai: boolean } | null>(null);
 
   const [rowMenuHandle] = useState(() => createMenuHandle<FsEntry>());
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const aiAbortRef = useRef<AbortController | null>(null);
-  const skipSearchForQueryRef = useRef<string | null>(null);
-  const completedSearchKeyRef = useRef<string | null>(null);
-  const triggeredAiSeqRef = useRef(0);
-  const prevRefreshSeqRef = useRef(refreshSeq);
-  const suggestedLabelRef = useRef<string | null>(null);
-  const onResultsChangeRef = useRef(onResultsChange);
-  onResultsChangeRef.current = onResultsChange;
 
-  const parsedFilter = useMemo(() => parseSearchQuery(input), [input]);
-  const filterDescription = useMemo(() => describeSearchFilter(parsedFilter), [parsedFilter]);
-  const regexError = useMemo(() => {
-    if (!useRegex) return null;
-    return (
-      (parsedFilter.q ? validateSearchRegex(parsedFilter.q) : null) ??
-      (parsedFilter.content ? validateSearchRegex(parsedFilter.content) : null)
-    );
-  }, [parsedFilter.content, parsedFilter.q, useRegex]);
-  const searchKey = `${serverId}\0${rootPath}\0${useRegex}\0${includeIgnored}\0${showHidden}\0${input}`;
   const hasQuery = input.trim().length > 0;
-  const canSave = Boolean(aiAnswer || (hasSearchCriteria(parsedFilter) && !regexError));
-
-  const rawEntries = useMemo(
-    () => (aiAnswer ? aiAnswer.entries : (searchData?.results ?? [])),
-    [aiAnswer, searchData],
-  );
-  const groupedEntries = useMemo(
-    () => groupSearchEntriesByParent(rootPath, rawEntries),
-    [rootPath, rawEntries],
-  );
-  const displayedEntries = useMemo(
-    () => groupedEntries.flatMap((g) => g.entries),
-    [groupedEntries],
-  );
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   const selectedEntries = useMemo(
     () => displayedEntries.filter((e) => selectedSet.has(e.path)),
     [displayedEntries, selectedSet],
   );
 
-  // Focus search input and reveal SearchColumn when opened or re-invoked with Cmd+F
   useEffect(() => {
     if (focusSeq <= 0) return;
     const frame = requestAnimationFrame(() => {
@@ -349,228 +287,31 @@ export const SearchColumn = ({
     return () => cancelAnimationFrame(frame);
   }, [focusSeq]);
 
-  // Reset search state if server or root folder changes
   useEffect(() => {
-    aiAbortRef.current?.abort();
-    aiAbortRef.current = null;
-    setAiLoading(false);
-    setAiAnswer(null);
-    setSearchData(null);
-    setError(null);
     setSaveOpen(false);
     setSaveError(null);
-    setPromptLabel(null);
-    completedSearchKeyRef.current = null;
-    suggestedLabelRef.current = null;
-  }, [serverId, rootPath]);
-
-  useEffect(() => {
-    return () => {
-      aiAbortRef.current?.abort();
-    };
-  }, []);
-
-  const runAi = async (promptOverride?: string, allowPreset = false) => {
-    const prompt = (promptOverride ?? input).trim();
-    if (!prompt || !aiConfigured || (useRegex && !allowPreset)) return;
-
-    aiAbortRef.current?.abort();
-    const ac = new AbortController();
-    aiAbortRef.current = ac;
-
-    setAiLoading(true);
-    setError(null);
-    setSaveOpen(false);
-
-    try {
-      const res = await postJson<AiSearchResponse>(
-        "/api/ai/search",
-        {
-          serverId,
-          dir: rootPath,
-          prompt,
-          hidden: showHidden,
-          ignored: includeIgnored,
-        },
-        ac.signal,
-      );
-      if (ac.signal.aborted) return;
-
-      if (res.kind === "filter") {
-        suggestedLabelRef.current = prompt;
-        setPromptLabel({ text: prompt, ai: true });
-        skipSearchForQueryRef.current = res.query;
-        setAiAnswer(null);
-        setSearchData(res.search);
-        onUpdateSearch(
-          { query: res.query, kind: "filter", regex: false },
-          { clearSelection: true },
-        );
-        onResultsChangeRef.current(
-          groupSearchEntriesByParent(rootPath, res.search.results).flatMap((g) => g.entries),
-        );
-      } else {
-        suggestedLabelRef.current = prompt;
-        setPromptLabel(null);
-        setSearchData(null);
-        setAiAnswer({ prompt, answer: res.answer, entries: res.entries });
-        onUpdateSearch({ query: prompt, kind: "ai", regex: false }, { clearSelection: true });
-        onResultsChangeRef.current(
-          groupSearchEntriesByParent(rootPath, res.entries).flatMap((g) => g.entries),
-        );
-      }
-    } catch (err) {
-      if (isAbortError(err)) return;
-      setError(err instanceof Error ? err.message : "AI search failed");
-    } finally {
-      if (aiAbortRef.current === ac) {
-        aiAbortRef.current = null;
-        setAiLoading(false);
-      }
-    }
-  };
-
-  // Run requested AI search (from Saved Search, Command Palette, or URL restore)
-  useEffect(() => {
-    if (!aiConfigured || aiRunSeq <= triggeredAiSeqRef.current) return;
-    triggeredAiSeqRef.current = aiRunSeq;
-    const trimmed = input.trim();
-    if (searchKind === "ai" && trimmed && aiAnswer?.prompt !== trimmed) {
-      void runAi(trimmed, true);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [aiConfigured, aiRunSeq, serverId, rootPath]);
-
-  // Debounced deterministic search
-  useEffect(() => {
-    const isRefresh = prevRefreshSeqRef.current !== refreshSeq;
-    prevRefreshSeqRef.current = refreshSeq;
-
-    if (searchKind === "ai" || (!useRegex && aiAnswer && input.trim() === aiAnswer.prompt)) {
-      return;
-    }
-    if (aiAnswer) {
-      setAiAnswer(null);
-    }
-
-    const filter = parseSearchQuery(input);
-    const effectiveFilter = useRegex ? { ...filter, regex: true } : filter;
-    if (!hasSearchCriteria(effectiveFilter)) {
-      completedSearchKeyRef.current = null;
-      setSearchData(null);
-      setSearching(false);
-      setError(null);
-      onResultsChangeRef.current([]);
-      return;
-    }
-
-    if (skipSearchForQueryRef.current === input && !isRefresh) {
-      skipSearchForQueryRef.current = null;
-      completedSearchKeyRef.current = searchKey;
-      return;
-    }
-    skipSearchForQueryRef.current = null;
-
-    const ac = new AbortController();
-    const delay = isRefresh ? 40 : 400;
-    const timer = setTimeout(async () => {
-      if (regexError) {
-        completedSearchKeyRef.current = null;
-        setSearching(false);
-        setSearchData(null);
-        setError(regexError);
-        onResultsChangeRef.current([]);
-        return;
-      }
-
-      try {
-        setSearching(true);
-        setError(null);
-        const params = searchFilterToParams(effectiveFilter, { showHidden, includeIgnored });
-        params.set("path", rootPath);
-        const data = await fetchJson<SearchResponse>(apiUrl(`/api/search?${params}`, serverId), {
-          signal: ac.signal,
-        });
-        if (!ac.signal.aborted) {
-          completedSearchKeyRef.current = searchKey;
-          setSearchData(data);
-          onResultsChangeRef.current(
-            groupSearchEntriesByParent(rootPath, data.results).flatMap((g) => g.entries),
-          );
-        }
-      } catch (err) {
-        if (isAbortError(err)) return;
-        if (!ac.signal.aborted) {
-          completedSearchKeyRef.current = null;
-          setError(err instanceof Error ? err.message : "Search failed");
-        }
-      } finally {
-        if (!ac.signal.aborted) setSearching(false);
-      }
-    }, delay);
-
-    return () => {
-      clearTimeout(timer);
-      ac.abort();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    input,
-    searchKind,
-    useRegex,
-    regexError,
-    showHidden,
-    includeIgnored,
-    rootPath,
-    serverId,
-    refreshSeq,
-  ]);
+  }, [rootPath]);
 
   const toggleRegex = () => {
-    const next = !useRegex;
-    skipSearchForQueryRef.current = null;
-    completedSearchKeyRef.current = null;
-    setPromptLabel(null);
-    suggestedLabelRef.current = null;
-    if (next) {
-      aiAbortRef.current?.abort();
-      aiAbortRef.current = null;
-      setAiLoading(false);
-      setAiAnswer(null);
-    }
-    setError(null);
-    onUpdateSearch({ regex: next, kind: "filter" });
+    panel.toggleRegex();
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
   const clearAll = () => {
-    aiAbortRef.current?.abort();
-    aiAbortRef.current = null;
-    skipSearchForQueryRef.current = null;
-    completedSearchKeyRef.current = null;
-    suggestedLabelRef.current = null;
-    setPromptLabel(null);
-    setAiLoading(false);
-    setAiAnswer(null);
-    setSearchData(null);
-    setError(null);
     setSaveOpen(false);
     setSaveError(null);
-    onUpdateSearch({ query: "", kind: "filter" }, { clearSelection: true });
-    onResultsChangeRef.current([]);
+    panel.clear();
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
   const handleEscape = () => {
-    if (aiLoading) aiAbortRef.current?.abort();
+    if (aiLoading) panel.stopAi();
     else if (hasQuery || aiAnswer) clearAll();
     else onClose();
   };
 
   const openSavePrompt = () => {
-    const defaultName =
-      suggestedLabelRef.current || filterDescription || input.trim() || "Saved search";
-    setSaveName(defaultName);
+    setSaveName(suggestedLabel || filterDescription || input.trim() || "Saved search");
     setSaveError(null);
     setSaveOpen(true);
   };
@@ -608,18 +349,8 @@ export const SearchColumn = ({
   };
 
   const runSaved = (saved: SavedSearch) => {
-    suggestedLabelRef.current = saved.name;
-    setPromptLabel(
-      saved.kind === "filter" && saved.name !== saved.query.trim()
-        ? { text: saved.name, ai: false }
-        : null,
-    );
-    skipSearchForQueryRef.current = null;
-    completedSearchKeyRef.current = null;
     setSaveOpen(false);
     setSaveError(null);
-    setError(null);
-    if (saved.kind !== "ai") setAiAnswer(null);
     onRunSaved(saved);
   };
 
@@ -631,9 +362,7 @@ export const SearchColumn = ({
   };
 
   const hasCurrentEmptyResults =
-    completedSearchKeyRef.current === searchKey &&
-    searchData !== null &&
-    searchData.results.length === 0;
+    !searching && hasCriteria && !regexError && !error && totalResults === 0;
 
   const showAiSuggestion =
     !useRegex &&
@@ -671,7 +400,7 @@ export const SearchColumn = ({
   const renderGroupedResults = (groups: readonly SearchEntryGroup[]) => (
     <VGroup gap="sm">
       {groups.map((group, groupIndex) => {
-        const header = group.subPath || (groupIndex > 0 ? folderTitle(rootPath) : "");
+        const header = group.subPath || (groupIndex > 0 ? entryNameFromPath(rootPath) : "");
         return (
           <VGroup key={group.subPath} gap="xs">
             {header && (
@@ -731,7 +460,7 @@ export const SearchColumn = ({
           )}
           <IconMagnifier size="xs" />
           <Text isBold size="sm">
-            <Truncate tooltip={!isMobile}>{`Search · ${folderTitle(rootPath)}`}</Truncate>
+            <Truncate tooltip={!isMobile}>{`Search · ${entryNameFromPath(rootPath)}`}</Truncate>
           </Text>
         </Group>
         <Group align="center" gap="xs" noShrink>
@@ -767,14 +496,7 @@ export const SearchColumn = ({
                 : "Name or *.glob..."
           }
           ariaLabel={`Search in ${rootPath}`}
-          state={[
-            input,
-            (next) => {
-              setPromptLabel(null);
-              suggestedLabelRef.current = null;
-              onUpdateSearch({ query: next, kind: "filter" });
-            },
-          ]}
+          state={[input, panel.setInput]}
           leftSlot={<IconMagnifier size="xs" kind="muted" />}
           rightSlot={
             <Group align="center" gap="xs" noShrink>
@@ -823,8 +545,11 @@ export const SearchColumn = ({
                     ariaLabel={aiLoading ? "Stop AI" : "Search or ask AI"}
                     disabled={useRegex || (!aiLoading && !hasQuery)}
                     onClick={() => {
-                      if (aiLoading) aiAbortRef.current?.abort();
-                      else void runAi();
+                      if (aiLoading) panel.stopAi();
+                      else {
+                        setSaveOpen(false);
+                        void panel.runAi();
+                      }
                     }}
                   >
                     {aiLoading ? <Spinner size="xs" /> : <IconSparkle size="xs" />}
@@ -852,7 +577,8 @@ export const SearchColumn = ({
                   hasCurrentEmptyResults)
               ) {
                 e.preventDefault();
-                void runAi();
+                setSaveOpen(false);
+                void panel.runAi();
               } else if (displayedEntries.length > 0) {
                 e.preventDefault();
                 const first = displayedEntries[0]!;
@@ -875,7 +601,16 @@ export const SearchColumn = ({
         )}
 
         {showAiSuggestion && (
-          <Button kind="ghost" size="xs" w="full" justify="start" onClick={() => void runAi()}>
+          <Button
+            kind="ghost"
+            size="xs"
+            w="full"
+            justify="start"
+            onClick={() => {
+              setSaveOpen(false);
+              void panel.runAi();
+            }}
+          >
             <IconSparkle size="xs" kind="accent" />
             <Text size="xs" kind="muted">
               Press Enter to search or ask AI
@@ -917,7 +652,7 @@ export const SearchColumn = ({
               </>
             )}
           </VGroup>
-        ) : !hasSearchCriteria(parsedFilter) ? (
+        ) : !hasCriteria ? (
           <VGroup pad="xs" gap="xs">
             {savedSearches.length === 0 ? (
               <VGroup pad="sm" gap="xs">
@@ -979,38 +714,32 @@ export const SearchColumn = ({
               </>
             )}
           </VGroup>
-        ) : searchData ? (
-          searchData.results.length === 0 ? (
-            <Group pad="md" justify="center">
-              <Text size="xs" kind="muted">
-                No matches found
-              </Text>
-            </Group>
-          ) : (
-            <VGroup pad="xs">{renderGroupedResults(groupedEntries)}</VGroup>
-          )
+        ) : !searching && totalResults === 0 ? (
+          <Group pad="md" justify="center">
+            <Text size="xs" kind="muted">
+              No matches found
+            </Text>
+          </Group>
+        ) : totalResults > 0 ? (
+          <VGroup pad="xs">{renderGroupedResults(groupedEntries)}</VGroup>
         ) : null}
       </ScrollArea>
 
-      {(hasSearchCriteria(parsedFilter) || aiAnswer) && (
+      {(hasCriteria || aiAnswer) && (
         <>
           <VGroup noShrink>
             <Line />
           </VGroup>
           <Group pad={["xs", "sm"]} align="center" justify="between" gap="xs" noShrink>
-            <Checkbox
-              id="io-search-ignored"
-              size="xs"
-              state={[includeIgnored, (next) => onUpdateSearch({ ignored: next })]}
-            >
+            <Checkbox id="io-search-ignored" size="xs" state={[includeIgnored, panel.setIgnored]}>
               <Text size="xs" kind="muted">
                 Include node_modules &amp; .git
               </Text>
             </Checkbox>
-            {searchData && searchData.results.length > 0 && !aiAnswer && (
+            {totalResults > 0 && !aiAnswer && (
               <Text size="xs" kind="muted">
-                {searchData.results.length}
-                {searchData.capped ? "+" : ""}
+                {totalResults}
+                {capped ? "+" : ""}
               </Text>
             )}
           </Group>

@@ -1,4 +1,10 @@
-import { filterEntries, sortEntries, type DirListing, type FsEntry } from "../../shared/types";
+import {
+  filterEntries,
+  parentDir,
+  sortEntries,
+  type DirListing,
+  type FsEntry,
+} from "../../shared/types";
 import type { ListQuery } from "../store";
 
 export type ColumnFilters = Record<string, string>;
@@ -29,6 +35,15 @@ export function resolveActiveColIdx(
     }
   }
   return columns.length - 1;
+}
+
+export function getSearchPrefixEnd(
+  columns: readonly (string | Pick<DirListing, "path">)[],
+  searchRootPath: string | null,
+): number {
+  if (!searchRootPath) return -1;
+  const target = searchRootPath === "/" ? "/" : parentDir(searchRootPath);
+  return columns.findIndex((c) => (typeof c === "string" ? c : c.path) === target);
 }
 
 export function getColumnFilter(filters: ColumnFilters, colPath: string): string {

@@ -1,4 +1,5 @@
-import type { QueryClient } from "@tanstack/react-query";
+import { useQueries, type QueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "vui";
 import {
   LOCAL_SERVER_ID,
@@ -13,8 +14,8 @@ import {
   type TransferResponse,
 } from "../shared/types";
 import { ApiError, postJson, type useActivities } from "./hooks/useActivities";
-import { isQueryCancelled, statQuery } from "./query";
-import { createStore, type MutationResult } from "./store";
+import { queryKeys, resolveCachedEntry, seedCachedEntry, statQuery } from "./query";
+import type { MutationResult } from "./store";
 
 export const CLIPBOX_STORAGE_KEY = "io:clipbox";
 
@@ -32,10 +33,9 @@ export function normalizeClipboxItems(raw: unknown): ClipboxItemRef[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: ClipboxItemRef[] = [];
-
   for (const item of raw) {
-    let serverId: string;
-    let path: string;
+    let serverId = "";
+    let path = "";
     if (typeof item === "string") {
       serverId = LOCAL_SERVER_ID;
       path = item.trim();
@@ -44,15 +44,13 @@ export function normalizeClipboxItems(raw: unknown): ClipboxItemRef[] {
       if (typeof obj.serverId !== "string" || typeof obj.path !== "string") continue;
       serverId = obj.serverId.trim();
       path = obj.path.trim();
-    } else {
-      continue;
     }
-
     if (!serverId || !path.startsWith("/") || path === "/" || path.includes("\0")) continue;
     const key = clipboxItemKey({ serverId, path });
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ serverId, path });
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({ serverId, path });
+    }
   }
   return out;
 }
@@ -68,14 +66,15 @@ export function loadStoredClipboxItems(): ClipboxItemRef[] {
 
 export function saveStoredClipboxItems(items: readonly ClipboxItemRef[]): void {
   try {
-    if (items.length === 0) {
-      localStorage.removeItem(CLIPBOX_STORAGE_KEY);
-    } else {
-      const refs = items.map(({ serverId, path }) => ({ serverId, path }));
-      localStorage.setItem(CLIPBOX_STORAGE_KEY, JSON.stringify(refs));
+    if (items.length === 0) localStorage.removeItem(CLIPBOX_STORAGE_KEY);
+    else {
+      localStorage.setItem(
+        CLIPBOX_STORAGE_KEY,
+        JSON.stringify(items.map(({ serverId, path }) => ({ serverId, path }))),
+      );
     }
   } catch {
-    // Ignore storage unavailability (e.g., private mode / tests)
+    // Ignore storage unavailability
   }
 }
 
@@ -94,25 +93,26 @@ export function areClipboxEntriesEqual(
 ): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    const left = a[i]!;
-    const right = b[i]!;
+    const l = a[i]!;
+    const r = b[i]!;
     if (
-      left.serverId !== right.serverId ||
-      left.path !== right.path ||
-      left.name !== right.name ||
-      Boolean(left.missing) !== Boolean(right.missing)
+      l.serverId !== r.serverId ||
+      l.path !== r.path ||
+      l.name !== r.name ||
+      Boolean(l.missing) !== Boolean(r.missing)
     ) {
       return false;
     }
-    if (left.entry === right.entry) continue;
-    if (!left.entry || !right.entry) return false;
+    if (l.entry === r.entry) continue;
     if (
-      left.entry.kind !== right.entry.kind ||
-      left.entry.targetKind !== right.entry.targetKind ||
-      left.entry.broken !== right.entry.broken ||
-      left.entry.isHidden !== right.entry.isHidden ||
-      left.entry.size !== right.entry.size ||
-      left.entry.mtimeMs !== right.entry.mtimeMs
+      !l.entry ||
+      !r.entry ||
+      l.entry.kind !== r.entry.kind ||
+      l.entry.targetKind !== r.entry.targetKind ||
+      l.entry.broken !== r.entry.broken ||
+      l.entry.isHidden !== r.entry.isHidden ||
+      l.entry.size !== r.entry.size ||
+      l.entry.mtimeMs !== r.entry.mtimeMs
     ) {
       return false;
     }
@@ -127,7 +127,6 @@ export function addClipboxEntries(
 ): ClipboxEntry[] {
   const valid = entries.filter((e) => e.path !== "/");
   if (valid.length === 0) return current as ClipboxEntry[];
-
   const byPath = new Map(valid.map((e) => [e.path, e]));
   let changed = false;
   const next = current.map((item) => {
@@ -139,7 +138,6 @@ export function addClipboxEntries(
     changed = true;
     return { serverId, path: fresh.path, name: fresh.name, entry: fresh };
   });
-
   for (const fresh of byPath.values()) {
     changed = true;
     next.push({ serverId, path: fresh.path, name: fresh.name, entry: fresh });
@@ -152,7 +150,7 @@ export function removeClipboxItems(
   items: readonly ClipboxItemRef[],
 ): ClipboxEntry[] {
   if (current.length === 0 || items.length === 0) return current as ClipboxEntry[];
-  const toRemove = new Set(items.map((item) => clipboxItemKey(item)));
+  const toRemove = new Set(items.map(clipboxItemKey));
   const next = current.filter((item) => !toRemove.has(clipboxItemKey(item)));
   return next.length === current.length ? (current as ClipboxEntry[]) : next;
 }
@@ -162,11 +160,7 @@ export function reconcileClipboxMutation(
   serverId: string,
   { selectPath, removedPaths }: { selectPath?: string; removedPaths?: readonly string[] },
 ): ClipboxEntry[] {
-  if (current.length === 0 || !removedPaths || removedPaths.length === 0) {
-    return current as ClipboxEntry[];
-  }
-
-  // Single-item rename: update the renamed entry and any nested paths inside it on serverId.
+  if (current.length === 0 || !removedPaths?.length) return current as ClipboxEntry[];
   if (removedPaths.length === 1 && selectPath) {
     const oldRoot = removedPaths[0]!;
     let changed = false;
@@ -201,7 +195,6 @@ export function reconcileClipboxMutation(
     }
     return changed ? next : (current as ClipboxEntry[]);
   }
-
   const next = current.filter(
     (item) =>
       item.serverId !== serverId ||
@@ -252,9 +245,7 @@ export function canCopyClipboxTo(
   let count = 0;
   for (const item of clipboxItems) {
     count += 1;
-    if (item.serverId === destServerId && isPathWithinRoot(destDir, item.path)) {
-      return false;
-    }
+    if (item.serverId === destServerId && isPathWithinRoot(destDir, item.path)) return false;
   }
   return count > 0;
 }
@@ -271,13 +262,6 @@ export function canMoveClipboxTo(
   return false;
 }
 
-export interface ClipboxDeps {
-  queryClient: QueryClient;
-  getServers: () => readonly ServerInfo[];
-  refreshServers: () => Promise<ServersResponse | null>;
-  runActivity: ReturnType<typeof useActivities>["runActivity"];
-}
-
 function connectedServerIds(servers: readonly ServerInfo[]): Set<string> {
   const out = new Set<string>([LOCAL_SERVER_ID]);
   for (const srv of servers) {
@@ -286,262 +270,262 @@ function connectedServerIds(servers: readonly ServerInfo[]): Set<string> {
   return out;
 }
 
-export function createClipboxController(deps: ClipboxDeps) {
-  const { queryClient } = deps;
-  const store = createStore<ClipboxEntry[]>(buildClipboxStubs(loadStoredClipboxItems()));
-  let mounted = false;
-  let refreshSeq = 0;
+export function useClipbox({
+  queryClient,
+  currentServerId,
+  openColumns,
+  servers,
+  refreshServers,
+  runActivity,
+}: {
+  queryClient: QueryClient;
+  currentServerId: string;
+  openColumns: readonly DirListing[];
+  servers: readonly ServerInfo[];
+  refreshServers: () => Promise<ServersResponse | null>;
+  runActivity: ReturnType<typeof useActivities>["runActivity"];
+}) {
+  const [refs, setRefs] = useState<ClipboxItemRef[]>(loadStoredClipboxItems);
+  const ctxRef = useRef({ refs, servers, refreshServers, runActivity });
+  ctxRef.current = { refs, servers, refreshServers, runActivity };
 
-  const commitClipbox = (
-    nextOrUpdater: ClipboxEntry[] | ((prev: ClipboxEntry[]) => ClipboxEntry[]),
+  const commitRefs = (
+    updater: ClipboxItemRef[] | ((prev: ClipboxItemRef[]) => ClipboxItemRef[]),
     persist = true,
   ) => {
-    const prev = store.get();
-    const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
-    if (next === prev || areClipboxEntriesEqual(prev, next)) return;
-    store.set(next);
-    if (persist) {
-      const changed =
-        prev.length !== next.length ||
-        prev.some((c, i) => c.serverId !== next[i]!.serverId || c.path !== next[i]!.path);
-      if (changed) saveStoredClipboxItems(next);
-    }
-  };
-
-  const refreshClipbox = async (targetServerIds?: readonly string[]) => {
-    const items = store.get();
-    if (items.length === 0) return;
-
-    const connected = connectedServerIds(deps.getServers());
-    const filterSet = targetServerIds ? new Set(targetServerIds) : null;
-    const toStat = items.filter(
-      (item) => connected.has(item.serverId) && (!filterSet || filterSet.has(item.serverId)),
-    );
-    if (toStat.length === 0) return;
-
-    const seq = ++refreshSeq;
-    const updates = new Map<string, ClipboxEntry>();
-
-    await Promise.all(
-      toStat.map(async (item) => {
-        const key = clipboxItemKey(item);
-        try {
-          const entry = await queryClient.fetchQuery(statQuery(item.serverId, item.path));
-          updates.set(key, {
-            serverId: item.serverId,
-            path: entry.path,
-            name: entry.name,
-            entry,
-          });
-        } catch (err) {
-          if (isQueryCancelled(err)) return;
-          if (err instanceof ApiError && err.status === 404) {
-            updates.set(key, {
-              serverId: item.serverId,
-              path: item.path,
-              name: entryNameFromPath(item.path),
-              entry: null,
-              missing: true,
-            });
-          }
-        }
-      }),
-    );
-
-    if (!mounted || seq !== refreshSeq || updates.size === 0) return;
-    commitClipbox((prev) => prev.map((item) => updates.get(clipboxItemKey(item)) ?? item), true);
-  };
-
-  const toggleClipbox = (serverId: string, entries: FsEntry[], add: boolean) => {
-    const valid = entries.filter((e) => e.path !== "/");
-    if (valid.length === 0) return;
-    refreshSeq += 1;
-    commitClipbox((prev) =>
-      add
-        ? addClipboxEntries(prev, serverId, valid)
-        : removeClipboxItems(
-            prev,
-            valid.map((e) => ({ serverId, path: e.path })),
-          ),
-    );
-    const label = valid.length === 1 ? "" : `${valid.length} `;
-    toast(add ? `Added ${label}to clipbox` : `Removed ${label}from clipbox`);
-  };
-
-  const removeFromClipbox = (serverId: string, targetPath: string) => {
-    refreshSeq += 1;
-    commitClipbox((prev) => removeClipboxItems(prev, [{ serverId, path: targetPath }]));
-  };
-
-  const clearClipbox = () => {
-    refreshSeq += 1;
-    commitClipbox([]);
-  };
-
-  const reconcileServerMutation = (
-    serverId: string,
-    mutation: { selectPath?: string; removedPaths?: readonly string[] },
-  ) => {
-    if (!mutation.removedPaths?.length || store.get().length === 0) return;
-    refreshSeq += 1;
-    commitClipbox((prev) => reconcileClipboxMutation(prev, serverId, mutation));
-  };
-
-  const applyClipbox = async (
-    mode: "copy" | "move",
-    destServerId: string,
-    destDir: string,
-    onApplied?: (result: MutationResult) => Promise<void> | void,
-  ) => {
-    const items = store.get();
-    if (items.length === 0) return;
-    if (
-      mode === "move"
-        ? !canMoveClipboxTo(items, destServerId, destDir)
-        : !canCopyClipboxTo(items, destServerId, destDir)
-    ) {
-      return;
-    }
-
-    const sources: ClipboxItemRef[] = items.map(({ serverId, path }) => ({ serverId, path }));
-    const hasCrossServer = sources.some((s) => s.serverId !== destServerId);
-    const activeVerb = mode === "move" ? "Moving" : "Copying";
-    const summaryLabel =
-      items.length === 1 ? entryNameFromPath(items[0]!.path) : `${items.length} items`;
-
-    const res = await deps.runActivity({
-      summary: `${activeVerb} ${summaryLabel}`,
-      errorLabel: `${mode === "move" ? "Move" : "Copy"} failed`,
-      run: ({ signal }) =>
-        postJson<TransferResponse>(
-          "/api/transfer",
-          { mode, destServerId, destDir, sources },
-          signal,
-        ),
-    });
-
-    const commitMove = (moved: readonly ClipboxItemRef[]) => {
-      if (moved.length === 0) return undefined;
-      refreshSeq += 1;
-      commitClipbox((prev) => removeClipboxItems(prev, moved));
-      return moved
-        .filter((s) => s.serverId === destServerId && parentDir(s.path) !== destDir)
-        .map((s) => s.path);
-    };
-
-    const destDirsForMoved = (moved: readonly ClipboxItemRef[]) => [
-      ...moved.filter((s) => s.serverId === destServerId).map((s) => parentDir(s.path)),
-      destDir,
-    ];
-
-    if (res.ok) {
-      if (hasCrossServer) void deps.refreshServers();
-      const doneVerb = mode === "move" ? "Moved" : "Copied";
-      toast(
-        items.length === 1
-          ? `${doneVerb} to ${destDir}`
-          : `${doneVerb} ${items.length} items to ${destDir}`,
-      );
-      const moved = res.value.movedSources ?? sources;
-      const removedPaths = mode === "move" ? commitMove(moved) : undefined;
-      await onApplied?.({
-        dirs: mode === "move" ? destDirsForMoved(moved) : [destDir],
-        removedPaths,
-      });
-      return;
-    }
-
-    const refreshedServers = hasCrossServer ? await deps.refreshServers() : null;
-    const isPreflight =
-      !res.cancelled &&
-      res.error instanceof ApiError &&
-      (res.error.status === 400 || res.error.status === 409);
-
-    let movedSources: ClipboxItemRef[] = [];
-    if (mode === "move" && !isPreflight) {
-      const connected = connectedServerIds(refreshedServers?.servers ?? deps.getServers());
-      const missing = await Promise.all(
-        sources.map(async (src): Promise<ClipboxItemRef | null> => {
-          if (!connected.has(src.serverId)) return null;
-          try {
-            await queryClient.fetchQuery(statQuery(src.serverId, src.path));
-            return null;
-          } catch (err) {
-            return err instanceof ApiError && err.status === 404 ? src : null;
-          }
-        }),
-      );
-      movedSources = missing.filter((item): item is ClipboxItemRef => item !== null);
-    }
-
-    const removedPaths = mode === "move" ? commitMove(movedSources) : undefined;
-    if (!isPreflight) {
-      await onApplied?.({
-        dirs: mode === "move" ? destDirsForMoved(movedSources) : [destDir],
-        removedPaths,
-      });
-    }
-  };
-
-  const mount = () => {
-    mounted = true;
-
-    const unsubCache = queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== "updated" || event.action.type !== "success" || store.get().length === 0) {
-        return;
-      }
-      const [prefix, sid, kind, dir] = event.query.queryKey;
-      if (prefix !== "s" || typeof sid !== "string" || kind !== "ls" || typeof dir !== "string") {
-        return;
-      }
-      const listing = event.query.state.data as DirListing | undefined;
-      if (!listing || listing.error) return;
-      commitClipbox((prev) => syncClipboxDirEntries(prev, sid, dir, listing.entries));
-    });
-
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== null && ev.key !== CLIPBOX_STORAGE_KEY) return;
-      const refs = loadStoredClipboxItems();
-      const prev = store.get();
+    setRefs((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
       if (
-        refs.length === prev.length &&
-        refs.every((r, i) => r.serverId === prev[i]!.serverId && r.path === prev[i]!.path)
+        prev.length === next.length &&
+        prev.every((item, i) => item.serverId === next[i]!.serverId && item.path === next[i]!.path)
+      ) {
+        return prev;
+      }
+      ctxRef.current.refs = next;
+      if (persist) saveStoredClipboxItems(next);
+      return next;
+    });
+  };
+  const commitRef = useRef(commitRefs);
+  commitRef.current = commitRefs;
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === null || ev.key === CLIPBOX_STORAGE_KEY) {
+        commitRef.current(loadStoredClipboxItems(), false);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  const connected = connectedServerIds(servers);
+  const openColsByPath = useMemo(
+    () => new Map(openColumns.filter((c) => !c.error).map((c) => [c.path, c])),
+    [openColumns],
+  );
+  const statResults = useQueries(
+    {
+      queries: refs.map((item) => ({
+        ...statQuery(item.serverId, item.path),
+        staleTime: 30_000,
+        enabled:
+          connected.has(item.serverId) &&
+          !(item.serverId === currentServerId && openColsByPath.has(parentDir(item.path))),
+      })),
+    },
+    queryClient,
+  );
+
+  const items = useMemo<ClipboxEntry[]>(
+    () =>
+      refs.map((ref, idx) => {
+        const openCol =
+          ref.serverId === currentServerId ? openColsByPath.get(parentDir(ref.path)) : undefined;
+        if (openCol) {
+          const hit = openCol.entries.find((e) => e.path === ref.path);
+          return hit
+            ? { serverId: ref.serverId, path: hit.path, name: hit.name, entry: hit }
+            : {
+                serverId: ref.serverId,
+                path: ref.path,
+                name: entryNameFromPath(ref.path),
+                entry: null,
+                missing: true,
+              };
+        }
+        const res = statResults[idx];
+        if (res?.isError && res.error instanceof ApiError && res.error.status === 404) {
+          return {
+            serverId: ref.serverId,
+            path: ref.path,
+            name: entryNameFromPath(ref.path),
+            entry: null,
+            missing: true,
+          };
+        }
+        const entry = res?.data ?? resolveCachedEntry(queryClient, ref.serverId, ref.path);
+        return {
+          serverId: ref.serverId,
+          path: entry?.path ?? ref.path,
+          name: entry?.name ?? entryNameFromPath(ref.path),
+          entry: entry ?? null,
+        };
+      }),
+    [currentServerId, openColsByPath, queryClient, refs, statResults],
+  );
+
+  const [actions] = useState(() => ({
+    refreshClipbox: async (targetServerIds?: readonly string[]) => {
+      const { refs: cur, servers: srvs } = ctxRef.current;
+      if (cur.length === 0) return;
+      const conn = connectedServerIds(srvs);
+      const filterSet = targetServerIds ? new Set(targetServerIds) : null;
+      await Promise.all(
+        cur
+          .filter((item) => conn.has(item.serverId) && (!filterSet || filterSet.has(item.serverId)))
+          .map((item) =>
+            queryClient
+              .invalidateQueries({
+                queryKey: queryKeys.stat(item.serverId, item.path),
+                exact: true,
+              })
+              .catch(() => {}),
+          ),
+      );
+    },
+
+    toggleClipbox: (serverId: string, entries: FsEntry[], add: boolean) => {
+      const valid = entries.filter((e) => e.path !== "/");
+      if (valid.length === 0) return;
+      if (add) {
+        for (const entry of valid) seedCachedEntry(queryClient, serverId, entry);
+      }
+      commitRef.current((prev) => {
+        const stubs = buildClipboxStubs(prev);
+        const next = add
+          ? addClipboxEntries(stubs, serverId, valid)
+          : removeClipboxItems(
+              stubs,
+              valid.map((e) => ({ serverId, path: e.path })),
+            );
+        return next.map(({ serverId: sid, path }) => ({ serverId: sid, path }));
+      });
+      const label = valid.length === 1 ? "" : `${valid.length} `;
+      toast(add ? `Added ${label}to clipbox` : `Removed ${label}from clipbox`);
+    },
+
+    removeFromClipbox: (serverId: string, targetPath: string) =>
+      commitRef.current((prev) =>
+        prev.filter((item) => !(item.serverId === serverId && item.path === targetPath)),
+      ),
+
+    clearClipbox: () => commitRef.current([]),
+
+    reconcileServerMutation: (
+      serverId: string,
+      mutation: { selectPath?: string; removedPaths?: readonly string[] },
+    ) => {
+      if (!mutation.removedPaths?.length || ctxRef.current.refs.length === 0) return;
+      commitRef.current((prev) =>
+        reconcileClipboxMutation(buildClipboxStubs(prev), serverId, mutation).map(
+          ({ serverId: sid, path }) => ({ serverId: sid, path }),
+        ),
+      );
+    },
+
+    applyClipbox: async (
+      mode: "copy" | "move",
+      destServerId: string,
+      destDir: string,
+      onApplied?: (result: MutationResult) => Promise<void> | void,
+    ) => {
+      const { refs: curRefs, refreshServers: refreshSrvs, runActivity: runAct } = ctxRef.current;
+      if (
+        curRefs.length === 0 ||
+        (mode === "move"
+          ? !canMoveClipboxTo(curRefs, destServerId, destDir)
+          : !canCopyClipboxTo(curRefs, destServerId, destDir))
       ) {
         return;
       }
-      refreshSeq += 1;
-      const byKey = new Map(prev.map((c) => [clipboxItemKey(c), c]));
-      const next = refs.map(
-        (r) =>
-          byKey.get(clipboxItemKey(r)) ?? {
-            serverId: r.serverId,
-            path: r.path,
-            name: entryNameFromPath(r.path),
-            entry: null,
-          },
-      );
-      commitClipbox(next, false);
-      if (next.some((c) => c.entry === null)) void refreshClipbox();
-    };
-    window.addEventListener("storage", onStorage);
-    return () => {
-      mounted = false;
-      refreshSeq += 1;
-      unsubCache();
-      window.removeEventListener("storage", onStorage);
-    };
-  };
 
-  return {
-    store,
-    mount,
-    actions: {
-      refreshClipbox,
-      toggleClipbox,
-      removeFromClipbox,
-      clearClipbox,
-      reconcileServerMutation,
-      applyClipbox,
+      const sources = curRefs.map(({ serverId, path }) => ({ serverId, path }));
+      const hasCrossServer = sources.some((s) => s.serverId !== destServerId);
+      const summaryLabel =
+        sources.length === 1 ? entryNameFromPath(sources[0]!.path) : `${sources.length} items`;
+
+      const res = await runAct({
+        summary: `${mode === "move" ? "Moving" : "Copying"} ${summaryLabel}`,
+        errorLabel: `${mode === "move" ? "Move" : "Copy"} failed`,
+        run: ({ signal }) =>
+          postJson<TransferResponse>(
+            "/api/transfer",
+            { mode, destServerId, destDir, sources },
+            signal,
+          ),
+      });
+
+      const commitMove = (moved: readonly ClipboxItemRef[]) => {
+        if (moved.length === 0) return undefined;
+        const drop = new Set(moved.map(clipboxItemKey));
+        commitRef.current((prev) => prev.filter((item) => !drop.has(clipboxItemKey(item))));
+        return moved
+          .filter((s) => s.serverId === destServerId && parentDir(s.path) !== destDir)
+          .map((s) => s.path);
+      };
+      const destDirsFor = (moved: readonly ClipboxItemRef[]) => [
+        ...moved.filter((s) => s.serverId === destServerId).map((s) => parentDir(s.path)),
+        destDir,
+      ];
+
+      if (res.ok) {
+        if (hasCrossServer) void refreshSrvs();
+        const verb = mode === "move" ? "Moved" : "Copied";
+        toast(
+          sources.length === 1
+            ? `${verb} to ${destDir}`
+            : `${verb} ${sources.length} items to ${destDir}`,
+        );
+        const moved = res.value.movedSources ?? sources;
+        await onApplied?.({
+          dirs: mode === "move" ? destDirsFor(moved) : [destDir],
+          removedPaths: mode === "move" ? commitMove(moved) : undefined,
+          entries: res.value.entries,
+        });
+        return;
+      }
+
+      const refreshed = hasCrossServer ? await refreshSrvs() : null;
+      const isPreflight =
+        !res.cancelled &&
+        res.error instanceof ApiError &&
+        (res.error.status === 400 || res.error.status === 409);
+      if (isPreflight) return;
+
+      let movedSources: ClipboxItemRef[] = [];
+      if (mode === "move") {
+        const conn = connectedServerIds(refreshed?.servers ?? ctxRef.current.servers);
+        const missing = await Promise.all(
+          sources.map(async (src) => {
+            if (!conn.has(src.serverId)) return null;
+            try {
+              await queryClient.fetchQuery(statQuery(src.serverId, src.path));
+              return null;
+            } catch (err) {
+              return err instanceof ApiError && err.status === 404 ? src : null;
+            }
+          }),
+        );
+        movedSources = missing.filter((item): item is ClipboxItemRef => item !== null);
+      }
+      await onApplied?.({
+        dirs: mode === "move" ? destDirsFor(movedSources) : [destDir],
+        removedPaths: mode === "move" ? commitMove(movedSources) : undefined,
+      });
     },
-  };
+  }));
+
+  return { items, actions };
 }

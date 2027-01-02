@@ -403,7 +403,7 @@ export function createIoServer(options: ServerOptions = {}) {
 
     if (req.method === "GET" && path === "/api/archive") {
       srv.timeout(req, 0);
-      return await archiveResponse(url.searchParams.getAll("path"), req.signal);
+      return await archiveResponse(url.searchParams.getAll("path"), req.signal, archives);
     }
 
     if (req.method === "POST" && path === "/api/archive/prepare") {

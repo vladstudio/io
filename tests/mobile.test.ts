@@ -195,9 +195,9 @@ describe("mobile helpers", () => {
     ).toEqual({ kind: "navigate", path: "/src/sub", preserveSearch: true });
   });
 
-  test("canPopHistoryTo detects matching ioPrevPath or Navigation API previous URL", () => {
-    expect(canPopHistoryTo("/src", { ioPath: "/src/a.ts", ioPrevPath: "/src" })).toBe(true);
-    expect(canPopHistoryTo("/src", { ioPath: "/src/a.ts", ioPrevPath: "/" })).toBe(false);
+  test("canPopHistoryTo detects matching history prevHref or Navigation API previous URL", () => {
+    expect(canPopHistoryTo("/src", { prevHref: "/?path=%2Fsrc" })).toBe(true);
+    expect(canPopHistoryTo("/src", { prevHref: "/?path=%2F" })).toBe(false);
     expect(canPopHistoryTo("/src", null)).toBe(false);
     expect(
       canPopHistoryTo(
@@ -215,15 +215,18 @@ describe("mobile helpers", () => {
         "http://127.0.0.1:10101/?path=%2Fsrc%2Fa.ts",
       ),
     ).toBe(false);
+    expect(canPopHistoryTo("/src", { prevHref: "/?path=%2Fsrc" }, null, undefined, "prod")).toBe(
+      false,
+    );
     expect(
       canPopHistoryTo(
         "/src",
-        { ioPath: "/src/a.ts", ioPrevPath: "/src", ioPrevServerId: "local" },
+        { prevHref: "/?server=prod&path=%2Fsrc" },
         null,
-        undefined,
+        "http://127.0.0.1:10101/?server=prod&path=%2Fsrc%2Fa.ts",
         "prod",
       ),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       canPopHistoryTo(
         "/src",

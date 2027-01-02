@@ -310,37 +310,10 @@ async function resolveArchiveTarget(targetPaths: string | string[]) {
 export async function archiveResponse(
   targetPaths: string | string[],
   signal?: AbortSignal,
+  store = new PreparedArchiveStore(),
 ): Promise<Response> {
-  throwIfAborted(signal);
-  const { parent, names, filename } = await resolveArchiveTarget(targetPaths);
-  throwIfAborted(signal);
-
-  // -y stores symlinks as links (avoiding cyclic-link hangs); ignore stderr to avoid pipe backpressure.
-  const proc = Bun.spawn(["zip", "-ryq", "-", "--", ...names], {
-    cwd: parent,
-    stdout: "pipe",
-    stderr: "ignore",
-  });
-
-  const onAbort = () => {
-    try {
-      proc.kill();
-    } catch {
-      // ignore if already exited
-    }
-  };
-  signal?.addEventListener("abort", onAbort, { once: true });
-  if (signal) void proc.exited.finally(() => signal.removeEventListener("abort", onAbort));
-
-  return new Response(proc.stdout, {
-    status: 200,
-    headers: {
-      "Cache-Control": "no-store",
-      "Content-Disposition": contentDisposition(filename, true),
-      "Content-Type": "application/zip",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
+  const { id } = await store.prepare(targetPaths, signal);
+  return store.downloadResponse(id);
 }
 
 async function runAbortableCommand(
