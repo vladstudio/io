@@ -35,11 +35,13 @@ import {
 } from "vui";
 import {
   describeSearchFilter,
+  groupSearchEntriesByParent,
   hasSearchCriteria,
   hasStructuredSearchFilters,
   parseSearchQuery,
   searchFilterToParams,
   validateSearchRegex,
+  type SearchEntryGroup,
 } from "../../shared/search";
 import {
   apiUrl,
@@ -92,14 +94,6 @@ interface SearchColumnProps {
   entryCommands: (entries: FsEntry[]) => Command[];
 }
 
-function relativeSearchSubpath(baseDir: string, entryPath: string): string {
-  const idx = entryPath.lastIndexOf("/");
-  const parent = idx <= 0 ? "/" : entryPath.slice(0, idx);
-  if (parent === baseDir) return "";
-  if (baseDir === "/") return parent.slice(1);
-  return parent.startsWith(`${baseDir}/`) ? parent.slice(baseDir.length + 1) : parent;
-}
-
 function folderTitle(path: string): string {
   if (path === "/") return "/";
   const idx = path.lastIndexOf("/");
@@ -116,7 +110,6 @@ function looksLikeNaturalLanguage(raw: string): boolean {
 
 function SearchResultRow({
   entry,
-  rootPath,
   targetEntries,
   isFocused,
   isInPath,
@@ -134,7 +127,6 @@ function SearchResultRow({
   entryCommands,
 }: {
   entry: FsEntry;
-  rootPath: string;
   targetEntries: FsEntry[];
   isFocused: boolean;
   isInPath: boolean;
@@ -153,8 +145,8 @@ function SearchResultRow({
 }) {
   const rowRef = useRef<HTMLButtonElement>(null);
   const isDir = isDirEntry(entry);
-  const subPath = relativeSearchSubpath(rootPath, entry.path);
   const highlighted = isFocused || isInPath || isRowSelected;
+  const textKind = entry.broken ? "danger" : entry.isHidden && !highlighted ? "muted" : undefined;
 
   useEffect(() => {
     if ((isFocused || isInPath) && pendingFocusPathRef?.current === entry.path) {
@@ -215,7 +207,9 @@ function SearchResultRow({
     >
       <Group isMax min_w={0} align="center" gap="sm">
         <EntryIcon entry={entry} expanded={isInPath} />
-        <EntryRowLabel name={entry.name} subPath={subPath} isMobile={isMobile} desktopSubMaxW={6} />
+        <Text size="sm" kind={textKind}>
+          <Truncate tooltip={!isMobile}>{entry.name}</Truncate>
+        </Text>
       </Group>
       {isInClipbox && <IconBox size="xs" />}
       {isFavorite && <IconStar size="xs" kind="warning" />}
@@ -318,9 +312,17 @@ export const SearchColumn = ({
   const hasQuery = input.trim().length > 0;
   const canSave = Boolean(aiAnswer || (hasSearchCriteria(parsedFilter) && !regexError));
 
-  const displayedEntries = useMemo(
+  const rawEntries = useMemo(
     () => (aiAnswer ? aiAnswer.entries : (searchData?.results ?? [])),
     [aiAnswer, searchData],
+  );
+  const groupedEntries = useMemo(
+    () => groupSearchEntriesByParent(rootPath, rawEntries),
+    [rootPath, rawEntries],
+  );
+  const displayedEntries = useMemo(
+    () => groupedEntries.flatMap((g) => g.entries),
+    [groupedEntries],
   );
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   const selectedEntries = useMemo(
@@ -397,13 +399,17 @@ export const SearchColumn = ({
           { query: res.query, kind: "filter", regex: false },
           { clearSelection: true },
         );
-        onResultsChangeRef.current(res.search.results);
+        onResultsChangeRef.current(
+          groupSearchEntriesByParent(rootPath, res.search.results).flatMap((g) => g.entries),
+        );
       } else {
         suggestedLabelRef.current = prompt;
         setSearchData(null);
         setAiAnswer({ prompt, answer: res.answer, entries: res.entries });
         onUpdateSearch({ query: prompt, kind: "ai", regex: false }, { clearSelection: true });
-        onResultsChangeRef.current(res.entries);
+        onResultsChangeRef.current(
+          groupSearchEntriesByParent(rootPath, res.entries).flatMap((g) => g.entries),
+        );
       }
     } catch (err) {
       if (isAbortError(err)) return;
@@ -477,7 +483,9 @@ export const SearchColumn = ({
         if (!ac.signal.aborted) {
           completedSearchKeyRef.current = searchKey;
           setSearchData(data);
-          onResultsChangeRef.current(data.results);
+          onResultsChangeRef.current(
+            groupSearchEntriesByParent(rootPath, data.results).flatMap((g) => g.entries),
+          );
         }
       } catch (err) {
         if (isAbortError(err)) return;
@@ -606,7 +614,6 @@ export const SearchColumn = ({
     <SearchResultRow
       key={entry.path}
       entry={entry}
-      rootPath={rootPath}
       targetEntries={
         selectedSet.has(entry.path) && selectedEntries.length > 0 ? selectedEntries : [entry]
       }
@@ -625,6 +632,28 @@ export const SearchColumn = ({
       onFocusInspector={onFocusInspector}
       entryCommands={entryCommands}
     />
+  );
+
+  const renderGroupedResults = (groups: readonly SearchEntryGroup[]) => (
+    <VGroup gap="sm">
+      {groups.map((group, groupIndex) => {
+        const header = group.subPath || (groupIndex > 0 ? folderTitle(rootPath) : "");
+        return (
+          <VGroup key={group.subPath} gap="xs">
+            {header && (
+              <Group pad={["none", "xs"]} min_w={0}>
+                <Text size="xs" kind="muted">
+                  <Truncate at="start" tooltip={!isMobile}>
+                    {header}
+                  </Truncate>
+                </Text>
+              </Group>
+            )}
+            <VGroup gap="xs">{group.entries.map((entry) => renderEntryRow(entry))}</VGroup>
+          </VGroup>
+        );
+      })}
+    </VGroup>
   );
 
   return (
@@ -879,7 +908,7 @@ export const SearchColumn = ({
                 <Text size="xs" kind="muted" isBold>
                   Referenced files
                 </Text>
-                <VGroup gap="xs">{aiAnswer.entries.map((entry) => renderEntryRow(entry))}</VGroup>
+                {renderGroupedResults(groupedEntries)}
               </>
             )}
           </VGroup>
@@ -956,9 +985,7 @@ export const SearchColumn = ({
               </Text>
             </Group>
           ) : (
-            <VGroup pad="xs" gap="xs">
-              {searchData.results.map((entry) => renderEntryRow(entry))}
-            </VGroup>
+            <VGroup pad="xs">{renderGroupedResults(groupedEntries)}</VGroup>
           )
         ) : null}
       </ScrollArea>

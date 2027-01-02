@@ -590,3 +590,35 @@ export function searchFilterToParams(
   params.set("ignored", ignored ? "1" : "0");
   return params;
 }
+
+export interface SearchEntryGroup {
+  subPath: string;
+  entries: FsEntry[];
+}
+
+export function relativeSearchSubpath(baseDir: string, entryPath: string): string {
+  const idx = entryPath.lastIndexOf("/");
+  const parent = idx <= 0 ? "/" : entryPath.slice(0, idx);
+  if (parent === baseDir) return "";
+  if (baseDir === "/") return parent.slice(1);
+  return parent.startsWith(`${baseDir}/`) ? parent.slice(baseDir.length + 1) : parent;
+}
+
+export function groupSearchEntriesByParent(
+  rootPath: string,
+  entries: readonly FsEntry[],
+): SearchEntryGroup[] {
+  const groups: SearchEntryGroup[] = [];
+  const byParent = new Map<string, FsEntry[]>();
+  for (const entry of entries) {
+    const subPath = relativeSearchSubpath(rootPath, entry.path);
+    let bucket = byParent.get(subPath);
+    if (!bucket) {
+      bucket = [];
+      byParent.set(subPath, bucket);
+      groups.push({ subPath, entries: bucket });
+    }
+    bucket.push(entry);
+  }
+  return groups;
+}

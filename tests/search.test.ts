@@ -8,14 +8,17 @@ import { createIoServer } from "../src/server/index";
 import {
   describeSearchFilter,
   formatSearchQuery,
+  groupSearchEntriesByParent,
   parseByteSize,
   parseDurationCutoffMs,
   parseSearchQuery,
+  relativeSearchSubpath,
   searchFilterToParams,
   validateSearchRegex,
 } from "../src/shared/search";
 import type {
   AiSearchResponse,
+  FsEntry,
   SearchesResponse,
   SearchResponse,
   ServerWsMessage,
@@ -85,6 +88,33 @@ describe("search query parsing & formatting", () => {
       "q=%5Erecent&regex=1&hidden=1&ignored=0",
     );
     expect(searchFilterToParams({ q: "recent" }).toString()).toBe("q=recent&hidden=1&ignored=0");
+  });
+
+  test("groups search entries by relative parent path while preserving first-seen group order", () => {
+    const entry = (path: string, kind: FsEntry["kind"] = "dir"): FsEntry => ({
+      name: path.slice(path.lastIndexOf("/") + 1),
+      path,
+      kind,
+      size: 0,
+      mtimeMs: 0,
+      mode: 0o755,
+      isHidden: false,
+    });
+    expect(relativeSearchSubpath("/Users/vlad", "/Users/vlad/Code/io")).toBe("Code");
+    expect(relativeSearchSubpath("/Users/vlad", "/Users/vlad/notes.txt")).toBe("");
+    expect(relativeSearchSubpath("/", "/Users/vlad")).toBe("Users");
+
+    const grouped = groupSearchEntriesByParent("/Users/vlad", [
+      entry("/Users/vlad/Code/Apps"),
+      entry("/Users/vlad/.local/bin/io", "file"),
+      entry("/Users/vlad/Code/io"),
+      entry("/Users/vlad/notes.txt", "file"),
+    ]);
+    expect(grouped.map((g) => [g.subPath, g.entries.map((e) => e.name)])).toEqual([
+      ["Code", ["Apps", "io"]],
+      [".local/bin", ["io"]],
+      ["", ["notes.txt"]],
+    ]);
   });
 });
 
