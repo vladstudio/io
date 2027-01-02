@@ -3,13 +3,16 @@ import {
   getColumnFilter,
   getColumnVisibleEntries,
   pruneFiltersToColumns,
-  reconcileFiltersOnLoad,
   resolveActiveColIdx,
   setColumnFilter,
 } from "../src/client/hooks/columnFilters";
 import type { DirListing, FsEntry } from "../src/shared/types";
 
-function makeEntry(path: string, kind: FsEntry["kind"] = "file"): FsEntry {
+function makeEntry(
+  path: string,
+  kind: FsEntry["kind"] = "file",
+  overrides: Partial<FsEntry> = {},
+): FsEntry {
   const name = path === "/" ? "/" : path.slice(path.lastIndexOf("/") + 1);
   return {
     name,
@@ -19,6 +22,7 @@ function makeEntry(path: string, kind: FsEntry["kind"] = "file"): FsEntry {
     mtimeMs: 0,
     mode: 0o644,
     isHidden: name.startsWith("."),
+    ...overrides,
   };
 }
 
@@ -28,7 +32,7 @@ function makeDir(path: string, entries: FsEntry[] = []): DirListing {
   return { path, name, parent, entries };
 }
 
-describe("column filter helpers", () => {
+describe("column filter & client-side view helpers", () => {
   test("resolveActiveColIdx targets the focused entry's column and falls back to the last column", () => {
     const root = makeDir("/", [makeEntry("/home", "dir")]);
     const home = makeDir("/home", [
@@ -62,7 +66,7 @@ describe("column filter helpers", () => {
     expect(getColumnFilter(clearedHome, "/home/zack")).toBe("te");
   });
 
-  test("pruneFiltersToColumns drops closed columns and keeps open panel filters", () => {
+  test("pruneFiltersToColumns drops closed columns and accepts paths or DirListings", () => {
     const home = makeDir("/home");
     const zack = makeDir("/home/zack");
     const temp = makeDir("/home/zack/temp");
@@ -75,7 +79,7 @@ describe("column filter helpers", () => {
     };
 
     expect(pruneFiltersToColumns(filters, [home, zack, temp])).toBe(filters);
-    expect(pruneFiltersToColumns(filters, [home, zack])).toEqual({
+    expect(pruneFiltersToColumns(filters, ["/home", "/home/zack"])).toEqual({
       "/home": "za",
       "/home/zack": "te",
     });
@@ -84,129 +88,44 @@ describe("column filter helpers", () => {
     });
   });
 
-  test("getColumnVisibleEntries filters multiple columns independently", () => {
-    const home = makeDir("/home", [
-      makeEntry("/home/alice", "dir"),
-      makeEntry("/home/zack", "dir"),
-    ]);
+  test("getColumnVisibleEntries filters, hides dotfiles, sorts client-side, and memoizes per column", () => {
     const zack = makeDir("/home/zack", [
-      makeEntry("/home/zack/.kate", "dir"),
-      makeEntry("/home/zack/temp", "dir"),
-      makeEntry("/home/zack/docs", "dir"),
-    ]);
-    const temp = makeDir("/home/zack/temp", [
-      makeEntry("/home/zack/temp/temp.txt"),
-      makeEntry("/home/zack/temp/test-1.md"),
+      makeEntry("/home/zack/.kate", "dir", { size: 0, mtimeMs: 100 }),
+      makeEntry("/home/zack/temp", "dir", { size: 0, mtimeMs: 300 }),
+      makeEntry("/home/zack/a.txt", "file", { size: 500, mtimeMs: 100 }),
+      makeEntry("/home/zack/b.txt", "file", { size: 100, mtimeMs: 500 }),
+      makeEntry("/home/zack/.env", "file", { size: 50, mtimeMs: 900 }),
     ]);
 
-    const filters = {
-      "/home": "za",
-      "/home/zack": "te",
-    };
+    // Filter only (no prefs)
+    const filters = { "/home/zack": "te" };
+    const filtered = getColumnVisibleEntries(zack, filters);
+    expect(filtered.map((e) => e.name)).toEqual([".kate", "temp"]);
+    // Unrelated filter updates reuse cached reference
+    expect(getColumnVisibleEntries(zack, setColumnFilter(filters, "/other", "x"))).toBe(filtered);
 
-    expect(getColumnVisibleEntries(home, filters).map((e) => e.name)).toEqual(["zack"]);
-    expect(getColumnVisibleEntries(zack, filters).map((e) => e.name)).toEqual([".kate", "temp"]);
-    expect(getColumnVisibleEntries(temp, filters)).toBe(temp.entries);
+    // Hide dotfiles + sort by size desc (folders always first)
+    const bySize = getColumnVisibleEntries(
+      zack,
+      {},
+      {
+        showHidden: false,
+        sortBy: "size",
+        sortDir: "desc",
+      },
+    );
+    expect(bySize.map((e) => e.name)).toEqual(["temp", "a.txt", "b.txt"]);
 
-    // Unrelated filter updates reuse the cached array reference for unchanged columns
-    const zackVisibleBefore = getColumnVisibleEntries(zack, filters);
-    const updatedFilters = setColumnFilter(filters, "/home/zack/temp", "md");
-    expect(getColumnVisibleEntries(zack, updatedFilters)).toBe(zackVisibleBefore);
-  });
-
-  test("reconcileFiltersOnLoad handles multi-column reloads, revealSelected, and broken branches", () => {
-    const home = makeDir("/home", [makeEntry("/home/zack", "dir")]);
-    const zack = makeDir("/home/zack", [
-      makeEntry("/home/zack/.kate", "dir"),
-      makeEntry("/home/zack/temp", "dir"),
-    ]);
-    const temp = makeDir("/home/zack/temp", [makeEntry("/home/zack/temp/test-1.md")]);
-    const cols = [home, zack, temp];
-
-    // Preserves all open column filters, including child preview column when parent folder is selected
-    const allFilters = {
-      "/home": "za",
-      "/home/zack": "te",
-      "/home/zack/temp": "md",
-    };
-    expect(
-      reconcileFiltersOnLoad({
-        filters: allFilters,
-        columns: cols,
-        selected: makeEntry("/home/zack/temp", "dir"),
-        prevFocusedNull: false,
-        prevActivePath: "/home/zack/temp",
-      }),
-    ).toEqual({ filters: allFilters });
-
-    // clearFilter resets all active filters
-    expect(
-      reconcileFiltersOnLoad({
-        filters: allFilters,
-        columns: cols,
-        selected: makeEntry("/home/zack/temp", "dir"),
-        prevFocusedNull: false,
-        prevActivePath: "/home/zack/temp",
-        clearFilter: true,
-      }),
-    ).toEqual({ filters: {} });
-
-    // revealSelected clears only the target column's filter when created/renamed entry wouldn't match
-    const newEntry = makeEntry("/home/zack/archive", "dir");
-    const zackWithArchive = makeDir("/home/zack", [...zack.entries, newEntry]);
-    const archiveCol = makeDir("/home/zack/archive");
-    expect(
-      reconcileFiltersOnLoad({
-        filters: allFilters,
-        columns: [home, zackWithArchive, archiveCol],
-        selected: newEntry,
-        prevFocusedNull: false,
-        prevActivePath: "/home/zack/archive",
-        revealSelected: true,
-      }),
-    ).toEqual({ filters: { "/home": "za" } });
-
-    // Truncates at the first broken ancestor filter (e.g. .kate hidden after toggle)
-    const zackNoKate = makeDir("/home/zack", [makeEntry("/home/zack/temp", "dir")]);
-    const kateCol = makeDir("/home/zack/.kate");
-    const brokenRes = reconcileFiltersOnLoad({
-      filters: { "/home": "za", "/home/zack": "ka", "/home/zack/.kate": "co" },
-      columns: [home, zackNoKate, kateCol],
-      selected: makeEntry("/home/zack/.kate", "dir"),
-      prevFocusedNull: false,
-      prevActivePath: "/home/zack/.kate",
-    });
-    expect(brokenRes.filters).toEqual({ "/home": "za", "/home/zack": "ka" });
-    expect(brokenRes.truncated).toEqual({
-      columns: [home, zackNoKate],
-      colIdx: 1,
-      colPath: "/home/zack",
-      fallback: null,
-    });
-
-    // Keeps 0-match last column focus cleanly when still 0 matches (non-truncating)
-    const zeroMatchStillEmpty = reconcileFiltersOnLoad({
-      filters: { "/home": "za", "/home/zack": "zzz" },
-      columns: [home, zack],
-      selected: makeEntry("/home/zack", "dir"),
-      prevFocusedNull: true,
-      prevActivePath: "/home/zack",
-    });
-    expect(zeroMatchStillEmpty).toEqual({ filters: { "/home": "za", "/home/zack": "zzz" } });
-
-    // Recovers fallback when a matching entry appears in a 0-match last column
-    const zeroMatchRes = reconcileFiltersOnLoad({
-      filters: { "/home": "za", "/home/zack": "ka" },
-      columns: [home, zack],
-      selected: makeEntry("/home/zack", "dir"),
-      prevFocusedNull: true,
-      prevActivePath: "/home/zack",
-    });
-    expect(zeroMatchRes.truncated).toEqual({
-      columns: [home, zack],
-      colIdx: 1,
-      colPath: "/home/zack",
-      fallback: makeEntry("/home/zack/.kate", "dir"),
-    });
+    // Sort by mtime desc with dotfiles visible
+    const byMtime = getColumnVisibleEntries(
+      zack,
+      {},
+      {
+        showHidden: true,
+        sortBy: "mtime",
+        sortDir: "desc",
+      },
+    );
+    expect(byMtime.map((e) => e.name)).toEqual(["temp", ".kate", ".env", "b.txt", "a.txt"]);
   });
 });

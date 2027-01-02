@@ -33,7 +33,7 @@ import {
 import { isDirEntry, parentDir, type DirListing, type FsEntry } from "../../shared/types";
 import { renderCommandMenuItems, type Command } from "../commands";
 import { EntryIcon } from "../fileIcon";
-import type { SelectMode } from "../hooks/useColumns";
+import type { SelectMode } from "../store";
 import { FilterIndicator, FilterInput } from "../typeFilter";
 
 const VIRTUALIZE_THRESHOLD = 150;

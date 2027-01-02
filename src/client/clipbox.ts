@@ -18,7 +18,7 @@ import {
   postJson,
   type useActivities,
 } from "./hooks/useActivities";
-import { createStore, type MutationResult } from "./hooks/useColumns";
+import { createStore, type MutationResult } from "./store";
 
 export const CLIPBOX_STORAGE_KEY = "io:clipbox";
 

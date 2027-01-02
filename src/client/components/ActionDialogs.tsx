@@ -25,7 +25,7 @@ import {
 } from "../../shared/types";
 import { EntryIcon, EntryRowLabel } from "../fileIcon";
 import { fetchJson, postJson } from "../hooks/useActivities";
-import type { MutationResult } from "../hooks/useColumns";
+import type { MutationResult } from "../store";
 
 export type DialogAction =
   | { kind: "mkdir"; dirPath: string }

@@ -42,6 +42,7 @@ import {
   IconTrash,
   IconX,
   Text,
+  VGroup,
   copyToClipboard,
   toast,
 } from "vui";
@@ -65,7 +66,7 @@ import { canCopyClipboxTo, canMoveClipboxTo, clipboxPathsForServer } from "./cli
 import type { DialogAction } from "./components/ActionDialogs";
 import { EntryIcon } from "./fileIcon";
 import { triggerDownload } from "./hooks/useActivities";
-import type { SelectMode } from "./hooks/useColumns";
+import type { SelectMode } from "./store";
 
 export const COMMAND_KBDS = {
   palette: "⌘K",
@@ -1047,7 +1048,11 @@ export function renderCommandMenuItems(
     const text = cmd.menuLabel ?? cmd.label;
     return (
       <Fragment key={cmd.id}>
-        {showSeparator && <Separator />}
+        {showSeparator && (
+          <VGroup noShrink pad={["sm", "none"]}>
+            <Separator />
+          </VGroup>
+        )}
         <Item kbd={cmd.kbd} onClick={() => void cmd.run()}>
           {cmd.icon}
           {cmd.danger ? (

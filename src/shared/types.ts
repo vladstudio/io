@@ -196,3 +196,28 @@ export function filterEntries<T extends { name: string }>(entries: T[], filter: 
   const query = filter.trim().toLowerCase();
   return query ? entries.filter((e) => e.name.toLowerCase().includes(query)) : entries;
 }
+
+const ENTRY_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+export function compareEntries(a: FsEntry, b: FsEntry, sortBy: SortBy, sortDir: SortDir): number {
+  const aDir = isDirEntry(a);
+  const bDir = isDirEntry(b);
+  if (aDir !== bDir) return aDir ? -1 : 1;
+
+  const mult = sortDir === "desc" ? -1 : 1;
+  let cmp = 0;
+  if (sortBy === "mtime") cmp = a.mtimeMs - b.mtimeMs;
+  else if (sortBy === "size") cmp = a.size - b.size;
+  if (cmp !== 0) return cmp * mult;
+
+  const nameCmp = ENTRY_COLLATOR.compare(a.name, b.name);
+  return sortBy === "name" ? nameCmp * mult : nameCmp;
+}
+
+export function sortEntries(
+  entries: readonly FsEntry[],
+  sortBy: SortBy,
+  sortDir: SortDir,
+): FsEntry[] {
+  return [...entries].sort((a, b) => compareEntries(a, b, sortBy, sortDir));
+}

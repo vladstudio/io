@@ -15,6 +15,7 @@ import {
   MenuSeparator,
   Spinner,
   Tooltip,
+  VGroup,
 } from "vui";
 import type { SortBy, SortDir } from "../../shared/types";
 import { COMMAND_KBDS } from "../commands";
@@ -127,12 +128,16 @@ export const TopBar = ({
           Refresh
         </MenuItem>
 
-        <MenuSeparator />
+        <VGroup noShrink pad={["sm", "none"]}>
+          <MenuSeparator />
+        </VGroup>
 
         <MenuRadioGroup value={sortBy} onValueChange={(v) => runCommand(`global.sort-${v}`)}>
-          <MenuRadioItem value="name">Sort by name</MenuRadioItem>
-          <MenuRadioItem value="mtime">Sort by modified</MenuRadioItem>
-          <MenuRadioItem value="size">Sort by size</MenuRadioItem>
+          <VGroup>
+            <MenuRadioItem value="name">Sort by name</MenuRadioItem>
+            <MenuRadioItem value="mtime">Sort by modified</MenuRadioItem>
+            <MenuRadioItem value="size">Sort by size</MenuRadioItem>
+          </VGroup>
         </MenuRadioGroup>
 
         <MenuCheckboxItem
@@ -142,7 +147,9 @@ export const TopBar = ({
           Descending
         </MenuCheckboxItem>
 
-        <MenuSeparator />
+        <VGroup noShrink pad={["sm", "none"]}>
+          <MenuSeparator />
+        </VGroup>
 
         <MenuCheckboxItem
           checked={showHidden}

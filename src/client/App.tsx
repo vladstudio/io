@@ -26,7 +26,8 @@ import { ServerSelector } from "./components/ServerSelector";
 import { TopBar } from "./components/TopBar";
 import { getColumnFilter } from "./hooks/columnFilters";
 import { useActivities } from "./hooks/useActivities";
-import { useWorkspace, type SelectMode } from "./hooks/useColumns";
+import { useWorkspace } from "./hooks/useWorkspace";
+import type { SelectMode } from "./store";
 import {
   navigateUpMobile,
   resolveMobileUpTarget,
@@ -114,12 +115,13 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   const [activitiesOpen, setActivitiesOpen] = useState(false);
 
   const { activities, cancelActivity } = activitiesState;
+  const { session, nav, favorites, clipbox, fileOps } = workspace;
+  const { actions: sessionActions } = session;
+  const { actions: navActions } = nav;
+  const { actions: favActions } = favorites;
+  const { actions: clipboxActions } = clipbox;
+  const { serverId, activeServer, servers, serversLoading, configError, wsConnected } = session;
   const {
-    serverId,
-    activeServer,
-    servers,
-    serversLoading,
-    configError,
     prefs,
     columns,
     visibleEntriesByCol,
@@ -128,57 +130,19 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     focused,
     selectedPaths,
     inspectFolder,
-    favorites,
-    favoritesLoading,
-    favoritesError,
-    favoritePaths,
-    clipbox,
     filters,
     filter,
     loading,
-    wsConnected,
-    refreshServers,
-    switchServer,
-    reconnectServer,
-    setInspectFolder,
-    openFolderInfo,
-    refreshFavorites,
-    toggleFavorites,
-    setShowHidden,
-    setSortBy,
-    setSortDir,
-    getActiveFilter,
-    setFilter,
-    setColumnFilter,
-    clearFilter,
-    openEntry,
-    moveFocus,
-    toggleFocusedSelection,
-    resetSelectionToFocused,
-    toggleSelectPathInColumn,
-    setSelection,
-    navigateTo,
-    refreshAll,
-    updateEntry,
-    applyMutation,
-    uploadFiles,
-    duplicateEntries,
-    downloadArchive,
-    deleteEntries,
-    compressEntries,
-    unzipEntries,
-    refreshClipbox,
-    toggleClipbox,
-    removeFromClipbox,
-    clearClipbox,
-    applyClipbox,
-  } = workspace;
+  } = nav;
 
-  const clipboxPaths = useMemo(() => clipboxPathsForServer(clipbox, serverId), [clipbox, serverId]);
+  const clipboxPaths = useMemo(
+    () => clipboxPathsForServer(clipbox.items, serverId),
+    [clipbox.items, serverId],
+  );
 
   useEffect(() => {
-    if (clipbox.length === 0 && clipboxOpen) setClipboxOpen(false);
-  }, [clipbox.length, clipboxOpen]);
+    if (clipbox.items.length === 0 && clipboxOpen) setClipboxOpen(false);
+  }, [clipbox.items.length, clipboxOpen]);
 
   useEffect(() => {
     if (activities.length === 0 && activitiesOpen) setActivitiesOpen(false);
@@ -211,8 +175,8 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   const prevInspectFolderRef = useRef<FsEntry | null>(null);
   const clearSelectMode = useCallback(() => {
     setSelectMode(false);
-    setSelection([]);
-  }, [setSelection]);
+    navActions.setSelection([]);
+  }, [navActions]);
 
   useEffect(() => {
     if (!isMobile) {
@@ -245,7 +209,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       const shouldFocus = !isMobile;
       pendingFocusPathRef.current = shouldFocus ? targetPath : null;
       const focusSeq = ++navFocusSeqRef.current;
-      void navigateTo(targetPath, opts).then((committed) => {
+      void navActions.navigateTo(targetPath, opts).then((committed) => {
         if (!shouldFocus || !committed || focusSeq !== navFocusSeqRef.current) return;
         requestAnimationFrame(() => {
           if (focusSeq !== navFocusSeqRef.current) return;
@@ -279,15 +243,15 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         });
       });
     },
-    [isMobile, navigateTo],
+    [isMobile, navActions],
   );
 
   const selectEntry = useCallback(
     (entry: FsEntry, colIdx: number, mode: SelectMode) => {
       navFocusSeqRef.current += 1;
-      void openEntry(entry, colIdx, mode);
+      void navActions.openEntry(entry, colIdx, mode);
     },
-    [openEntry],
+    [navActions],
   );
 
   const toggleSelectMode = useCallback(() => {
@@ -295,11 +259,11 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       clearSelectMode();
       return;
     }
-    setSelection([]);
+    navActions.setSelection([]);
     setSelectMode(true);
-  }, [clearSelectMode, selectMode, setSelection]);
+  }, [clearSelectMode, navActions, selectMode]);
 
-  const closeInspector = useCallback(() => setInspectFolder(null), [setInspectFolder]);
+  const closeInspector = useCallback(() => navActions.setInspectFolder(null), [navActions]);
   const openPalette = useCallback(() => setPaletteOpen(true), []);
   const navigateRoot = useCallback(() => navigateToPath("/"), [navigateToPath]);
 
@@ -332,78 +296,66 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     () => ({
       select: selectEntry,
       openDialog: setDialogAction,
-      duplicate: (entries) => void duplicateEntries(entries),
-      compress: (entries) => void compressEntries(entries),
-      unzip: (entries) => void unzipEntries(entries),
+      duplicate: (entries) => void fileOps.duplicateEntries(entries),
+      compress: (entries) => void fileOps.compressEntries(entries),
+      unzip: (entries) => void fileOps.unzipEntries(entries),
       requestUpload: (dirPath) => {
         uploadTargetRef.current = dirPath;
         uploadInputRef.current?.click();
       },
-      inspectFolder: (dirPath) => void openFolderInfo(dirPath),
-      toggleFavorites: (paths, add) => void toggleFavorites(paths, add),
-      toggleClipbox: (entries, add) => toggleClipbox(serverId, entries, add),
+      inspectFolder: (dirPath) => void navActions.openFolderInfo(dirPath),
+      toggleFavorites: (paths, add) => void favActions.toggleFavorites(paths, add),
+      toggleClipbox: (entries, add) => clipboxActions.toggleClipbox(serverId, entries, add),
       applyClipbox: (mode, destDir) =>
-        void applyClipbox(mode, serverId, destDir, (res) => applyMutation(res, serverId)),
+        void clipboxActions.applyClipbox(mode, serverId, destDir, (res) =>
+          navActions.applyMutation(res, serverId),
+        ),
       openSearch: (dirPath) => {
         pendingFocusPathRef.current = null;
         setDialogAction({ kind: "search", dirPath });
       },
       navigate: navigateToPath,
-      refresh: refreshAll,
-      setShowHidden,
-      setSortBy,
-      setSortDir,
-      clearFilter: () => clearFilter(isMobile ? effectiveActiveColumn?.path : undefined),
+      refresh: navActions.refreshAll,
+      setShowHidden: navActions.setShowHidden,
+      setSortBy: navActions.setSortBy,
+      setSortDir: navActions.setSortDir,
+      clearFilter: () => navActions.clearFilter(isMobile ? effectiveActiveColumn?.path : undefined),
       closeInspector,
-      clearSelection: isMobile ? () => setSelection([]) : resetSelectionToFocused,
+      clearSelection: isMobile
+        ? () => navActions.setSelection([])
+        : navActions.resetSelectionToFocused,
       openFavorites: () => {
-        void refreshFavorites();
+        void favActions.refreshFavorites();
         setFavoritesOpen(true);
       },
       openClipbox: () => {
-        void refreshClipbox();
+        void clipboxActions.refreshClipbox();
         setClipboxOpen(true);
       },
       openActivities: () => setActivitiesOpen(true),
-      clearClipbox,
-      switchServer: (id) => void switchServer(id),
-      reconnectServer: () => void reconnectServer(),
-      downloadArchive: (paths) => void downloadArchive(paths),
+      clearClipbox: clipboxActions.clearClipbox,
+      switchServer: (id) => void sessionActions.switchServer(id),
+      reconnectServer: () => void sessionActions.reconnectServer(),
+      downloadArchive: (paths) => void fileOps.downloadArchive(paths),
     }),
     [
-      applyClipbox,
-      applyMutation,
-      clearClipbox,
-      clearFilter,
+      clipboxActions,
       closeInspector,
-      compressEntries,
-      downloadArchive,
-      duplicateEntries,
       effectiveActiveColumn?.path,
+      favActions,
+      fileOps,
       isMobile,
+      navActions,
       navigateToPath,
-      openFolderInfo,
-      reconnectServer,
-      refreshAll,
-      refreshClipbox,
-      refreshFavorites,
-      resetSelectionToFocused,
       selectEntry,
       serverId,
-      setSelection,
-      setShowHidden,
-      setSortBy,
-      setSortDir,
-      switchServer,
-      toggleClipbox,
-      toggleFavorites,
-      unzipEntries,
+      sessionActions,
     ],
   );
 
   useEffect(() => {
-    if (paletteOpen) void refreshFavorites();
-  }, [paletteOpen, refreshFavorites]);
+    if (paletteOpen) void favActions.refreshFavorites();
+  }, [favActions, paletteOpen]);
 
   const commands = useCommandRegistry(
     {
@@ -413,9 +365,9 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       activeColIdx: effectiveActiveColIdx,
       nextColumnPath: isMobile ? undefined : nextColumnPath,
       batchSelectedEntries: isMobile ? mobileView.batchSelectedEntries : batchSelectedEntries,
-      favorites,
-      favoritePaths,
-      clipbox,
+      favorites: favorites.items,
+      favoritePaths: favorites.paths,
+      clipbox: clipbox.items,
       activitiesCount: activities.length,
       showHidden: prefs.showHidden,
       sortDir: prefs.sortDir,
@@ -498,8 +450,8 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
 
   useTypeFilter({
     enabled: !isMobile && !isServerBlocked && !overlayOpen && columns.length > 0,
-    filter: getActiveFilter,
-    setFilter,
+    filter: navActions.getActiveFilter,
+    setFilter: navActions.setFilter,
     ignoreEvent: isInOverlay,
   });
 
@@ -513,18 +465,18 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
 
       if (hotkey === "up" || hotkey === "down" || hotkey === "left" || hotkey === "right") {
         navFocusSeqRef.current += 1;
-        const nextPath = moveFocus(hotkey);
+        const nextPath = navActions.moveFocus(hotkey);
         if (nextPath && focusAfterNav) pendingFocusPathRef.current = nextPath;
       } else if (hotkey === "shift+up" || hotkey === "shift+down") {
         navFocusSeqRef.current += 1;
-        const nextPath = moveFocus(hotkey === "shift+up" ? "up" : "down", true);
+        const nextPath = navActions.moveFocus(hotkey === "shift+up" ? "up" : "down", true);
         if (nextPath && focusAfterNav) pendingFocusPathRef.current = nextPath;
       } else if (hotkey === "space") {
-        if (!ev.repeat) toggleFocusedSelection();
+        if (!ev.repeat) navActions.toggleFocusedSelection();
       } else if (hotkey === "slash") {
         commands.run("global.search");
       } else if (hotkey === "backspace" || hotkey === "delete") {
-        if (hotkey === "backspace" && getActiveFilter().length > 0) return;
+        if (hotkey === "backspace" && navActions.getActiveFilter().length > 0) return;
         commands.run("selected.delete");
       } else if (hotkey === "escape") {
         void (
@@ -551,10 +503,10 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   const clipboxDestCol = isMobile ? mobileView.leafColumn : activeColumn;
   const clipboxDestDir = clipboxDestCol && !clipboxDestCol.error ? clipboxDestCol.path : undefined;
   const canCopyClipboxHere = Boolean(
-    clipboxDestDir && canCopyClipboxTo(clipbox, serverId, clipboxDestDir),
+    clipboxDestDir && canCopyClipboxTo(clipbox.items, serverId, clipboxDestDir),
   );
   const canMoveClipboxHere = Boolean(
-    clipboxDestDir && canMoveClipboxTo(clipbox, serverId, clipboxDestDir),
+    clipboxDestDir && canMoveClipboxTo(clipbox.items, serverId, clipboxDestDir),
   );
 
   const inspectorNode = inspectorEntry ? (
@@ -567,7 +519,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       getCommands={getInspectorCommands}
       onClose={!isMobile && inspectFolder ? closeInspector : undefined}
       onExpandedChange={!isMobile ? () => setInspectorScrollTick((n) => n + 1) : undefined}
-      onEntryUpdated={updateEntry}
+      onEntryUpdated={navActions.updateEntry}
     />
   ) : null;
 
@@ -583,7 +535,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
             uploadTargetRef.current ||
             (isMobile ? mobileView.leafColumn?.path : columns[activeContext.colIdx]?.path);
           if (targetDir && e.target.files?.length) {
-            void uploadFiles(targetDir, e.target.files);
+            void fileOps.uploadFiles(targetDir, e.target.files);
           }
           e.target.value = "";
         }}
@@ -598,8 +550,8 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
             servers={servers}
             serversLoading={serversLoading}
             configError={configError}
-            onRefresh={() => void refreshServers()}
-            onSelectServer={(id) => void switchServer(id)}
+            onRefresh={() => void sessionActions.refreshServers()}
+            onSelectServer={(id) => void sessionActions.switchServer(id)}
           />
         }
         leading={
@@ -607,19 +559,19 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
             <FavoritesPopover
               open={favoritesOpen}
               onOpenChange={setFavoritesOpen}
-              favorites={favorites}
-              loading={favoritesLoading}
-              error={favoritesError}
+              favorites={favorites.items}
+              loading={favorites.loading}
+              error={favorites.error}
               disabled={isServerBlocked}
-              onRetry={() => void refreshFavorites()}
-              onRefresh={() => void refreshFavorites()}
+              onRetry={() => void favActions.refreshFavorites()}
+              onRefresh={() => void favActions.refreshFavorites()}
               onNavigate={navigateToPath}
-              onRemove={(targetPath) => void toggleFavorites([targetPath], false)}
+              onRemove={(targetPath) => void favActions.toggleFavorites([targetPath], false)}
             />
             <ClipboxPopover
               open={clipboxOpen}
               onOpenChange={setClipboxOpen}
-              clipbox={clipbox}
+              clipbox={clipbox.items}
               currentServerId={serverId}
               servers={servers}
               serversLoading={serversLoading}
@@ -627,15 +579,17 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
               canCopyHere={canCopyClipboxHere}
               canMoveHere={canMoveClipboxHere}
               onApplyClipbox={(mode, destDir) =>
-                void applyClipbox(mode, serverId, destDir, (res) => applyMutation(res, serverId))
+                void clipboxActions.applyClipbox(mode, serverId, destDir, (res) =>
+                  navActions.applyMutation(res, serverId),
+                )
               }
-              onRefresh={() => void refreshClipbox()}
+              onRefresh={() => void clipboxActions.refreshClipbox()}
               onNavigate={navigateToPath}
               onNavigateServer={(targetServerId, targetPath) =>
-                void switchServer(targetServerId, targetPath)
+                void sessionActions.switchServer(targetServerId, targetPath)
               }
-              onRemove={removeFromClipbox}
-              onClear={clearClipbox}
+              onRemove={clipboxActions.removeFromClipbox}
+              onClear={clipboxActions.clearClipbox}
             />
           </>
         }
@@ -654,7 +608,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         }
         connectionError={midSessionError}
         isConnecting={isServerConnecting}
-        onReconnect={() => void reconnectServer()}
+        onReconnect={() => void sessionActions.reconnectServer()}
         commandsDisabled={columns.length === 0 || isServerBlocked}
         runCommand={commands.run}
         onOpenCommands={openPalette}
@@ -682,7 +636,11 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
               </Text>
             )}
             <Group justify="end">
-              <Button kind="bordered" size="sm" onClick={() => void switchServer(LOCAL_SERVER_ID)}>
+              <Button
+                kind="bordered"
+                size="sm"
+                onClick={() => void sessionActions.switchServer(LOCAL_SERVER_ID)}
+              >
                 Switch to Local
               </Button>
             </Group>
@@ -698,11 +656,19 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
               {blockingError}
             </Note>
             <Group justify="end" gap="sm">
-              <Button kind="bordered" size="sm" onClick={() => void switchServer(LOCAL_SERVER_ID)}>
+              <Button
+                kind="bordered"
+                size="sm"
+                onClick={() => void sessionActions.switchServer(LOCAL_SERVER_ID)}
+              >
                 Switch to Local
               </Button>
               {activeServer && (
-                <Button kind="primary" size="sm" onClick={() => void reconnectServer()}>
+                <Button
+                  kind="primary"
+                  size="sm"
+                  onClick={() => void sessionActions.reconnectServer()}
+                >
                   Retry
                 </Button>
               )}
@@ -723,7 +689,9 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
                     : mobileView.leafColumn.entries
                 }
                 filter={mobileView.filter || undefined}
-                onFilterChange={(next) => setColumnFilter(mobileView.leafColumn!.path, next)}
+                onFilterChange={(next) =>
+                  navActions.setColumnFilter(mobileView.leafColumn!.path, next)
+                }
                 focusedPath={mobileView.focused?.path ?? null}
                 selectedPaths={mobileView.selectedPaths}
                 pendingFocusPathRef={pendingFocusPathRef}
@@ -733,12 +701,14 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
                 selectMode={selectMode}
                 onToggleSelectMode={toggleSelectMode}
                 onToggleSelectEntry={(entry) =>
-                  toggleSelectPathInColumn(mobileView.leafColumn!.path, entry.path)
+                  navActions.toggleSelectPathInColumn(mobileView.leafColumn!.path, entry.path)
                 }
-                onSetSelectedPaths={(paths) => setSelection(paths, mobileView.leafColumn!.path)}
+                onSetSelectedPaths={(paths) =>
+                  navActions.setSelection(paths, mobileView.leafColumn!.path)
+                }
                 onNavigateUp={mobileUpTarget ? handleMobileBack : undefined}
                 onNavigateAncestor={navigateToPath}
-                favoritePaths={favoritePaths}
+                favoritePaths={favorites.paths}
                 clipboxPaths={clipboxPaths}
                 onSelectEntry={selectEntry}
                 folderCommands={commands.folderFor}
@@ -762,7 +732,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
                     entries={visibleEntriesByCol[index] ?? col.entries}
                     filter={colFilter || undefined}
                     onFilterChange={
-                      colFilter ? (next) => !next && clearFilter(col.path) : undefined
+                      colFilter ? (next) => !next && navActions.clearFilter(col.path) : undefined
                     }
                     nextColumnPath={nextCol?.path}
                     focusedPath={focused?.path ?? null}
@@ -770,7 +740,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
                     tabTargetPath={isActiveCol ? focusTargetPath : undefined}
                     pendingFocusPathRef={pendingFocusPathRef}
                     isActive={isActiveCol}
-                    favoritePaths={favoritePaths}
+                    favoritePaths={favorites.paths}
                     clipboxPaths={clipboxPaths}
                     onSelectEntry={selectEntry}
                     folderCommands={commands.folderFor}
@@ -799,10 +769,10 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         action={dialogAction}
         showHidden={prefs.showHidden}
         onClose={() => setDialogAction(null)}
-        onCompleted={(res) => void applyMutation(res, serverId)}
+        onCompleted={(res) => void navActions.applyMutation(res, serverId)}
         onDeleteEntries={(entries) => {
           clearSelectMode();
-          void deleteEntries(entries);
+          void fileOps.deleteEntries(entries);
         }}
         onNavigate={navigateToPath}
       />
@@ -830,7 +800,7 @@ export function App() {
 
   return (
     <Workspace
-      key={workspace.serverId}
+      key={workspace.session.serverId}
       workspace={workspace}
       activitiesState={activitiesState}
       isMobile={isMobile}

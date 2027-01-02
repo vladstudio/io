@@ -20,6 +20,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { posix } from "node:path";
 import {
+  compareEntries,
   fileExtension,
   isDirEntry,
   isFileEntry,
@@ -996,20 +997,7 @@ export async function unzipEntries(
 }
 
 function sortEntries(entries: FsEntry[], sortBy: SortBy, sortDir: SortDir): FsEntry[] {
-  const mult = sortDir === "desc" ? -1 : 1;
-  return entries.sort((a, b) => {
-    const aDir = isDirEntry(a);
-    const bDir = isDirEntry(b);
-    if (aDir !== bDir) return aDir ? -1 : 1;
-
-    let cmp = 0;
-    if (sortBy === "mtime") cmp = a.mtimeMs - b.mtimeMs;
-    else if (sortBy === "size") cmp = a.size - b.size;
-    if (cmp !== 0) return cmp * mult;
-
-    const nameCmp = COLLATOR.compare(a.name, b.name);
-    return sortBy === "name" ? nameCmp * mult : nameCmp;
-  });
+  return entries.sort((a, b) => compareEntries(a, b, sortBy, sortDir));
 }
 
 export interface ListOptions {

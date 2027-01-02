@@ -1,10 +1,19 @@
-import { filterEntries, type DirListing, type FsEntry } from "../../shared/types";
+import { filterEntries, sortEntries, type DirListing, type FsEntry } from "../../shared/types";
+import type { ListQuery } from "../store";
 
 export type ColumnFilters = Record<string, string>;
 
 const visibleCache = new WeakMap<
   DirListing,
-  { rawEntries: FsEntry[]; query: string; visible: FsEntry[] }
+  {
+    rawEntries: FsEntry[];
+    query: string;
+    showHidden: boolean;
+    sortBy: ListQuery["sortBy"];
+    sortDir: ListQuery["sortDir"];
+    shouldSort: boolean;
+    visible: FsEntry[];
+  }
 >();
 
 export function resolveActiveColIdx(
@@ -44,11 +53,11 @@ export function setColumnFilter(
 
 export function pruneFiltersToColumns(
   filters: ColumnFilters,
-  columns: readonly Pick<DirListing, "path">[],
+  columns: readonly (string | Pick<DirListing, "path">)[],
 ): ColumnFilters {
   const keys = Object.keys(filters);
   if (keys.length === 0) return filters;
-  const openPaths = new Set(columns.map((c) => c.path));
+  const openPaths = new Set(columns.map((c) => (typeof c === "string" ? c : c.path)));
   let changed = false;
   const next: ColumnFilters = {};
   for (const key of keys) {
@@ -62,103 +71,44 @@ export function pruneFiltersToColumns(
   return changed ? next : filters;
 }
 
-export function getColumnVisibleEntries(column: DirListing, filters: ColumnFilters): FsEntry[] {
+export function getColumnVisibleEntries(
+  column: DirListing,
+  filters: ColumnFilters,
+  prefs?: ListQuery,
+): FsEntry[] {
   const query = getColumnFilter(filters, column.path);
-  if (!query) return column.entries;
+  const showHidden = prefs?.showHidden ?? true;
+  const sortBy = prefs?.sortBy ?? "name";
+  const sortDir = prefs?.sortDir ?? "asc";
+  const shouldSort = Boolean(prefs);
+
+  if (!query && showHidden && !shouldSort) return column.entries;
+
   const cached = visibleCache.get(column);
-  if (cached && cached.rawEntries === column.entries && cached.query === query) {
+  if (
+    cached &&
+    cached.rawEntries === column.entries &&
+    cached.query === query &&
+    cached.showHidden === showHidden &&
+    cached.sortBy === sortBy &&
+    cached.sortDir === sortDir &&
+    cached.shouldSort === shouldSort
+  ) {
     return cached.visible;
   }
-  const visible = filterEntries(column.entries, query);
-  visibleCache.set(column, { rawEntries: column.entries, query, visible });
+
+  let visible = showHidden ? column.entries : column.entries.filter((e) => !e.isHidden);
+  if (query) visible = filterEntries(visible, query);
+  if (shouldSort) visible = sortEntries(visible, sortBy, sortDir);
+
+  visibleCache.set(column, {
+    rawEntries: column.entries,
+    query,
+    showHidden,
+    sortBy,
+    sortDir,
+    shouldSort,
+    visible,
+  });
   return visible;
-}
-
-type LoadFilterResolution =
-  | { filters: ColumnFilters; truncated?: undefined }
-  | {
-      filters: ColumnFilters;
-      truncated: {
-        columns: DirListing[];
-        colIdx: number;
-        colPath: string;
-        fallback: FsEntry | null;
-      };
-    };
-
-export function reconcileFiltersOnLoad({
-  filters,
-  columns,
-  selected,
-  prevFocusedNull,
-  prevActivePath,
-  clearFilter,
-  revealSelected,
-}: {
-  filters: ColumnFilters;
-  columns: DirListing[];
-  selected: FsEntry | null;
-  prevFocusedNull: boolean;
-  prevActivePath: string;
-  clearFilter?: boolean;
-  revealSelected?: boolean;
-}): LoadFilterResolution {
-  if (clearFilter) return { filters: {} };
-
-  let nextFilters = pruneFiltersToColumns(filters, columns);
-
-  if (revealSelected && selected) {
-    const selColIdx = resolveActiveColIdx(columns, selected.path);
-    const selCol = selColIdx >= 0 ? columns[selColIdx] : undefined;
-    if (selCol && getColumnFilter(nextFilters, selCol.path)) {
-      const visible = getColumnVisibleEntries(selCol, nextFilters);
-      if (!visible.some((e) => e.path === selected.path)) {
-        nextFilters = setColumnFilter(nextFilters, selCol.path, "");
-      }
-    }
-    return { filters: nextFilters };
-  }
-
-  if (Object.keys(nextFilters).length === 0) {
-    return { filters: nextFilters };
-  }
-
-  const lastIdx = columns.length - 1;
-  const lastCol = lastIdx >= 0 ? columns[lastIdx] : undefined;
-  const wasFocusedNullInLastCol =
-    prevFocusedNull &&
-    Boolean(lastCol) &&
-    prevActivePath === lastCol!.path &&
-    Boolean(getColumnFilter(nextFilters, lastCol!.path));
-
-  const selColIdx = wasFocusedNullInLastCol
-    ? lastIdx
-    : resolveActiveColIdx(columns, selected?.path ?? null);
-
-  for (let i = 0; i <= selColIdx && i < columns.length; i += 1) {
-    const col = columns[i]!;
-    if (!getColumnFilter(nextFilters, col.path)) continue;
-    const visible = getColumnVisibleEntries(col, nextFilters);
-    const isTargetCol = i === selColIdx;
-    const broken = isTargetCol
-      ? wasFocusedNullInLastCol
-        ? visible.length > 0
-        : !selected || !visible.some((e) => e.path === selected.path)
-      : !visible.some((e) => e.path === columns[i + 1]!.path);
-
-    if (broken) {
-      const truncatedCols = columns.slice(0, i + 1);
-      return {
-        filters: pruneFiltersToColumns(nextFilters, truncatedCols),
-        truncated: {
-          columns: truncatedCols,
-          colIdx: i,
-          colPath: col.path,
-          fallback: visible[0] ?? null,
-        },
-      };
-    }
-  }
-
-  return { filters: nextFilters };
 }

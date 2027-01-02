@@ -1,19 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { createDirCache } from "../src/client/cache/dirCache";
 import { CLIPBOX_STORAGE_KEY } from "../src/client/clipbox";
+import { getColumnVisibleEntries } from "../src/client/hooks/columnFilters";
 import { resetSelection } from "../src/client/hooks/selection";
 import type { ActivityContext, ActivityResult } from "../src/client/hooks/useActivities";
 import {
-  applyEntryUpdated,
-  applyLoadedChain,
-  applyWatchedDirUpdate,
-  beginFocusEntry,
-  createInitialColumnsState,
-  createStore,
-  createWorkspaceController,
-  finishOpenDir,
-  readUrlLocation,
-  writeUrlLocation,
-} from "../src/client/hooks/useColumns";
+  createInitialNavigationState,
+  reconcileWatchedDir,
+} from "../src/client/hooks/useNavigation";
+import { createWorkspaceController } from "../src/client/hooks/useWorkspace";
+import { createStore, readUrlLocation, writeUrlLocation } from "../src/client/store";
 import type { ColumnsResponse, DirListing, FsEntry, ServerInfo } from "../src/shared/types";
 
 function makeEntry(path: string, overrides: Partial<FsEntry> = {}): FsEntry {
@@ -36,7 +32,7 @@ function makeDir(path: string, entries: FsEntry[] = [], error?: string): DirList
   return { path, name, parent, entries, error };
 }
 
-describe("columns store & transitions", () => {
+describe("store, dirCache, url & navigation transitions", () => {
   test("createStore notifies on change, skips no-op updates, and supports unsubscribe", () => {
     const store = createStore({ count: 1 });
     let calls = 0;
@@ -56,196 +52,194 @@ describe("columns store & transitions", () => {
     expect(calls).toBe(1);
   });
 
-  test("beginFocusEntry and finishOpenDir handle null, file, open dir, and new dir", () => {
-    const file = makeEntry("/dir/a.txt");
-    const openSub = makeEntry("/dir/sub", { kind: "dir" });
-    const closedSub = makeEntry("/dir/other", { kind: "dir" });
-    const rootCol = makeDir("/", [makeEntry("/dir", { kind: "dir" })]);
-    const dirCol = makeDir("/dir", [openSub, closedSub, file]);
-    const subCol = makeDir("/dir/sub", [makeEntry("/dir/sub/x.txt")]);
-
-    const base = {
-      ...createInitialColumnsState(false),
-      columns: [rootCol, dirCol, subCol],
-      focused: makeEntry("/dir/sub/x.txt"),
-      activePath: "/dir/sub/x.txt",
-      inspectFolder: makeEntry("/dir", { kind: "dir" }),
-      filters: { "/dir": "s", "/dir/sub": "x" },
-    };
-
-    const nullRes = beginFocusEntry(base, null, 1, {
-      colPath: "/dir",
-      selection: resetSelection(null),
-    });
-    expect(nullRes.needsLs).toBe(false);
-    expect(nullRes.state.focused).toBeNull();
-    expect(nullRes.state.activePath).toBe("/dir");
-    expect(nullRes.state.inspectFolder).toBeNull();
-    expect(nullRes.state.columns.map((c) => c.path)).toEqual(["/", "/dir"]);
-    expect(nullRes.state.filters).toEqual({ "/dir": "s" });
-
-    const fileRes = beginFocusEntry(base, file, 1, {
-      selection: resetSelection(file.path),
-    });
-    expect(fileRes.needsLs).toBe(false);
-    expect(fileRes.state.loading).toBe(false);
-    expect(fileRes.state.columns.map((c) => c.path)).toEqual(["/", "/dir"]);
-
-    const openRes = beginFocusEntry(base, openSub, 1);
-    expect(openRes.needsLs).toBe(false);
-    expect(openRes.state.columns.map((c) => c.path)).toEqual(["/", "/dir", "/dir/sub"]);
-
-    const dirRes = beginFocusEntry(base, closedSub, 1);
-    expect(dirRes.needsLs).toBe(true);
-    expect(dirRes.state.loading).toBe(true);
-
-    const otherCol = makeDir("/dir/other", [makeEntry("/dir/other/new.md")]);
-    const done = finishOpenDir(dirRes.state, 1, otherCol);
-    expect(done.loading).toBe(false);
-    expect(done.columns.map((c) => c.path)).toEqual(["/", "/dir", "/dir/other"]);
-    expect(done.filters).toEqual({ "/dir": "s" });
-  });
-
-  test("applyEntryUpdated updates focused, inspectFolder, and column entries atomically", () => {
+  test("dirCache patches entries atomically, syncs stat updates to parent, marks error listings stale, and evicts subtrees", () => {
+    const cache = createDirCache();
     const stale = makeEntry("/dir/a.txt", { size: 10, mtimeMs: 1000 });
-    const fresh = makeEntry("/dir/a.txt", { size: 120, mtimeMs: 2000, mode: 0o644 });
-    const dirEntry = makeEntry("/dir", { kind: "dir" });
-    const state = {
-      ...createInitialColumnsState(),
-      columns: [makeDir("/", [dirEntry]), makeDir("/dir", [stale])],
-      focused: stale,
-      inspectFolder: stale,
-      activePath: stale.path,
-    };
+    const fresh = makeEntry("/dir/a.txt", { size: 120, mtimeMs: 2000 });
+    const statUpdated = makeEntry("/dir/a.txt", { size: 150, mtimeMs: 3000 });
+    const rootEntry = makeEntry("/", { kind: "dir", mtimeMs: 500 });
 
-    expect(applyEntryUpdated(state, makeEntry("/other/z.txt"))).toBe(state);
+    cache.seedDir("local", makeDir("/dir", [stale]));
+    cache.seedDir("local", makeDir("/dir/sub", [makeEntry("/dir/sub/nested.txt")]));
+    cache.seedStat("local", rootEntry);
 
-    const updated = applyEntryUpdated(state, fresh);
-    expect(updated.focused).toBe(fresh);
-    expect(updated.inspectFolder).toBe(fresh);
-    expect(updated.columns[1]?.entries[0]).toBe(fresh);
-    expect(applyEntryUpdated(updated, fresh)).toBe(updated);
+    expect(cache.patchEntry("local", makeEntry("/other/z.txt"))).toBe(false);
+    expect(cache.patchEntry("local", fresh)).toBe(true);
+    expect(cache.lookupEntry("local", "/dir/a.txt")).toBe(fresh);
+    expect(cache.lookupEntry("local", "/")).toBe(rootEntry);
+    expect(cache.patchEntry("local", fresh)).toBe(false);
+
+    // seedStat must also refresh the parent directory listing so lookupEntry never returns stale metadata
+    cache.seedStat("local", statUpdated);
+    expect(cache.lookupEntry("local", "/dir/a.txt")).toBe(statUpdated);
+
+    // Error listings are never cached as fresh
+    cache.seedDir("local", makeDir("/denied", [], "Permission denied"));
+    expect(cache.isStale("local", "/denied")).toBe(true);
+
+    // evictSubtree removes deleted/renamed folder and nested cached descendants
+    cache.evictSubtree("local", ["/dir/sub"]);
+    expect(cache.getDir("local", "/dir/sub")).toBeUndefined();
+    expect(cache.getDir("local", "/dir")).toBeDefined();
   });
 
-  test("applyLoadedChain handles keepNullFocus, keepInspect, preserveSelection, and truncated branches", () => {
-    const homeDir = makeEntry("/home", { kind: "dir" });
-    const dotDir = makeEntry("/home/.git", { kind: "dir", isHidden: true });
-    const notes = makeEntry("/home/notes.md");
-    const keepA = makeEntry("/home/a.txt");
-    const hiddenB = makeEntry("/home/.env", { isHidden: true });
-    const rootCol = makeDir("/", [homeDir]);
-    const homeCol = makeDir("/home", [dotDir, keepA, hiddenB, notes]);
+  test("dirCache deduplicates concurrent fetches, isolates single-caller aborts, and pins active dirs during LRU eviction", async () => {
+    const prevFetch = globalThis.fetch;
+    let lsCalls = 0;
+    let releaseLs: (() => void) | null = null;
+    globalThis.fetch = ((_input: RequestInfo | URL) => {
+      lsCalls += 1;
+      return new Promise<Response>((resolve) => {
+        releaseLs = () => resolve(Response.json(makeDir("/work", [makeEntry("/work/a.txt")])));
+      });
+    }) as typeof fetch;
 
-    const state = {
-      ...createInitialColumnsState(),
-      columns: [rootCol, homeCol],
-      focused: null,
-      activePath: "/home",
-      selection: {
-        selectedPaths: [keepA.path, hiddenB.path],
-        anchorPath: keepA.path,
-        shiftBasePaths: null,
-      },
-      inspectFolder: homeDir,
-      filters: { "/home": "zzz" },
-    };
+    try {
+      const pinned = new Set(["/pinned"]);
+      const cache = createDirCache({
+        isPinned: (srv, path) => srv === "local" && pinned.has(path),
+      });
 
-    const nullKeep = applyLoadedChain(
-      state,
-      { activePath: "/home", selected: homeDir, columns: [rootCol, homeCol] },
-      {
-        prevFocusedNull: true,
-        prevActivePath: "/home",
-        query: { showHidden: true, sortBy: "name", sortDir: "asc" },
-      },
-    );
-    expect(nullKeep.truncated).toBeUndefined();
-    expect(nullKeep.state.focused).toBeNull();
-    expect(nullKeep.state.inspectFolder).toBe(homeDir);
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const p1 = cache.fetchDir("local", "/work", { signal: ac1.signal });
+      const p2 = cache.fetchDir("local", "/work", { signal: ac2.signal });
+      expect(lsCalls).toBe(1);
 
-    const noHiddenHome = makeDir("/home", [keepA, notes]);
-    const hiddenToggle = applyLoadedChain(
-      {
-        ...state,
-        columns: [rootCol, homeCol, makeDir("/home/.git")],
-        focused: keepA,
-        activePath: keepA.path,
-        inspectFolder: dotDir,
-        filters: {},
-      },
-      {
-        activePath: notes.path,
-        selected: notes,
-        columns: [rootCol, noHiddenHome, makeDir("/home/.git")],
-      },
-      {
-        prevFocusedNull: false,
-        prevActivePath: keepA.path,
-        query: { showHidden: false, sortBy: "name", sortDir: "asc" },
-        preserveSelection: state.selection,
-      },
-    );
-    expect(hiddenToggle.truncated).toBeUndefined();
-    expect(hiddenToggle.state.inspectFolder).toBeNull();
-    expect(hiddenToggle.state.selection.selectedPaths).toEqual([keepA.path]);
+      // Aborting one waiter must not abort the shared request while another waiter remains
+      ac1.abort();
+      await expect(p1).rejects.toMatchObject({ name: "AbortError" });
+      releaseLs!();
+      const listing = await p2;
+      expect(listing.path).toBe("/work");
 
-    const truncated = applyLoadedChain(
-      { ...state, filters: { "/": "ho", "/home": "no", "/home/.git": "co" } },
-      {
-        activePath: "/home/.git",
-        selected: dotDir,
-        columns: [rootCol, noHiddenHome, makeDir("/home/.git")],
-      },
-      {
-        prevFocusedNull: false,
-        prevActivePath: "/home/.git",
-        query: { showHidden: false, sortBy: "name", sortDir: "asc" },
-      },
-    );
-    expect(truncated.truncated?.fallback?.path).toBe(notes.path);
-    expect(truncated.state.columns.map((c) => c.path)).toEqual(["/", "/home"]);
-    expect(truncated.state.focused?.path).toBe(notes.path);
-    expect(truncated.urlPath).toBe(notes.path);
+      // LRU eviction preserves pinned directories beyond MAX_CACHED_DIRS (200)
+      cache.seedDir("local", makeDir("/pinned"));
+      for (let i = 0; i < 210; i += 1) {
+        cache.seedDir("local", makeDir(`/tmp/d-${i}`));
+      }
+      expect(cache.getDir("local", "/pinned")).toBeDefined();
+      expect(cache.getDir("local", "/tmp/d-0")).toBeUndefined();
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 
-  test("applyWatchedDirUpdate updates focused and inspector, and handles vanished focused fallback", () => {
-    const dirEntry = makeEntry("/dir", { kind: "dir" });
+  test("session serializes favorite mutations and suppresses stale GET refreshes", async () => {
+    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome");
+    const favOrder: string[] = [];
+    let releaseFirstPost: (() => void) | null = null;
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/servers") {
+        return Promise.resolve(
+          Response.json({
+            servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
+          }),
+        );
+      }
+      if (url.startsWith("/api/columns?")) {
+        return Promise.resolve(Response.json(columnsPayload("/home")));
+      }
+      if (url === "/api/favorites") {
+        favOrder.push(method);
+        if (method === "POST" && !releaseFirstPost) {
+          return new Promise<Response>((resolve) => {
+            releaseFirstPost = () =>
+              resolve(
+                Response.json({ favorites: [{ path: "/a", name: "a", entry: makeEntry("/a") }] }),
+              );
+          });
+        }
+        return Promise.resolve(
+          Response.json({
+            favorites:
+              method === "GET"
+                ? []
+                : [
+                    { path: "/a", name: "a", entry: makeEntry("/a") },
+                    { path: "/b", name: "b", entry: makeEntry("/b") },
+                  ],
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
+    }) as typeof fetch;
+
+    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
+    const unmount = ctrl.mount();
+    try {
+      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/home");
+      favOrder.length = 0;
+
+      const first = ctrl.actions.toggleFavorites(["/a"], true);
+      const second = ctrl.actions.toggleFavorites(["/b"], true);
+      // Refresh while mutations are queued must be skipped rather than clobbering state
+      await ctrl.actions.refreshFavorites();
+      expect(favOrder).toEqual(["POST"]);
+
+      releaseFirstPost!();
+      await Promise.all([first, second]);
+      expect(favOrder).toEqual(["POST", "POST"]);
+      expect(ctrl.session.store.get().favorites.map((f) => f.path)).toEqual(["/a", "/b"]);
+    } finally {
+      unmount();
+      harness.cleanup();
+    }
+  });
+
+  test("reconcileWatchedDir updates inspector, truncates vanished children, and handles vanished focused fallback", () => {
     const a = makeEntry("/dir/a.txt", { size: 10 });
     const b = makeEntry("/dir/b.txt", { size: 20 });
     const sub = makeEntry("/dir/sub", { kind: "dir" });
+    const prevCol = makeDir("/dir", [sub, a, b]);
     const base = {
-      ...createInitialColumnsState(false),
-      columns: [makeDir("/", [dirEntry]), makeDir("/dir", [sub, a, b])],
-      focused: a,
+      ...createInitialNavigationState(false),
+      dirPaths: ["/", "/dir"],
+      focusedPath: a.path,
       activePath: a.path,
       selection: resetSelection(a.path),
-      inspectFolder: sub,
+      inspectPath: sub.path,
     };
 
-    const aUpdated = makeEntry("/dir/a.txt", { size: 15, mtimeMs: 2000 });
-    const bUpdated = makeEntry("/dir/b.txt", { size: 25, mtimeMs: 2000 });
-    const subUpdated = makeEntry("/dir/sub", { kind: "dir", mtimeMs: 2000 });
-    const res1 = applyWatchedDirUpdate(
-      base,
-      "/dir",
-      makeDir("/dir", [subUpdated, aUpdated, bUpdated]),
-    );
+    // Normal refresh preserves focus & inspector
+    const res1 = reconcileWatchedDir(base, "/dir", prevCol, makeDir("/dir", [sub, a, b]));
     expect(res1?.refreshInspectPath).toBeUndefined();
-    expect(res1?.state.focused).toBe(aUpdated);
-    expect(res1?.state.inspectFolder).toBe(subUpdated);
+    expect(res1?.state.focusedPath).toBe(a.path);
+    expect(res1?.state.inspectPath).toBe(sub.path);
 
-    const selfInspectRes = applyWatchedDirUpdate(
-      { ...base, inspectFolder: dirEntry },
+    // Self-inspected directory triggers stat refresh
+    const selfInspectRes = reconcileWatchedDir(
+      { ...base, inspectPath: "/dir" },
       "/dir",
+      prevCol,
       makeDir("/dir", [sub, a, b]),
     );
     expect(selfInspectRes?.refreshInspectPath).toBe("/dir");
 
-    const res2 = applyWatchedDirUpdate(base, "/dir", makeDir("/dir", [sub, b]));
+    // Vanished focused entry falls back to sibling at same index
+    const res2 = reconcileWatchedDir(base, "/dir", prevCol, makeDir("/dir", [sub, b]));
     expect(res2?.focusFallback?.entry?.path).toBe(b.path);
-    expect(res2?.state.focused?.path).toBe(b.path);
+    expect(res2?.state.focusedPath).toBe(b.path);
     expect(res2?.state.selection.selectedPaths).toEqual([b.path]);
-    expect(res2?.state.inspectFolder).toBeNull();
+    expect(res2?.state.inspectPath).toBeNull();
+
+    // Vanished open child column truncates dirPaths and falls back inside parent
+    const nested = {
+      ...createInitialNavigationState(false),
+      dirPaths: ["/", "/dir", "/dir/sub"],
+      focusedPath: "/dir/sub/x.txt",
+      activePath: "/dir/sub/x.txt",
+      selection: resetSelection("/dir/sub/x.txt"),
+      inspectPath: "/dir/sub",
+    };
+    const res3 = reconcileWatchedDir(nested, "/dir", prevCol, makeDir("/dir", [a, b]));
+    expect(res3?.state.dirPaths).toEqual(["/", "/dir"]);
+    expect(res3?.focusFallback?.entry?.path).toBe(a.path);
+    expect(res3?.state.focusedPath).toBe(a.path);
+    expect(res3?.state.inspectPath).toBeNull();
   });
 
   test("readUrlLocation and writeUrlLocation track serverId, path, and history ioPrev state", () => {
@@ -438,7 +432,7 @@ function setupControllerHarness(initialHref: string) {
   };
 }
 
-function columnsPayload(target: string): ColumnsResponse {
+function columnsPayload(target: string, extraLeafEntries: FsEntry[] = []): ColumnsResponse {
   const parts = target.split("/").filter(Boolean);
   const dirs = ["/"];
   for (const seg of parts) dirs.push(`${dirs.at(-1) === "/" ? "" : dirs.at(-1)}/${seg}`);
@@ -446,13 +440,16 @@ function columnsPayload(target: string): ColumnsResponse {
     activePath: target,
     selected: makeEntry(target, { kind: "dir" }),
     columns: dirs.map((dirPath, idx) =>
-      makeDir(dirPath, dirs[idx + 1] ? [makeEntry(dirs[idx + 1]!, { kind: "dir" })] : []),
+      makeDir(
+        dirPath,
+        dirs[idx + 1] ? [makeEntry(dirs[idx + 1]!, { kind: "dir" })] : extraLeafEntries,
+      ),
     ),
   };
 }
 
 describe("unified workspace controller", () => {
-  test("syncs history, prefs, watches, clipbox across all connected servers, and remounts cleanly", async () => {
+  test("syncs history, client-side prefs, cache hits, watches, clipbox across servers, and remounts cleanly", async () => {
     const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome");
     harness.storageMap.set(
       CLIPBOX_STORAGE_KEY,
@@ -482,7 +479,19 @@ describe("unified workspace controller", () => {
       }
       if (url.startsWith("/api/columns?") || url.startsWith("/api/s/nas/columns?")) {
         const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
-        return Response.json(columnsPayload(path));
+        const extras =
+          path === "/home"
+            ? [
+                makeEntry("/home/.env"),
+                makeEntry("/home/docs", { kind: "dir" }),
+                makeEntry("/home/a.txt", { size: 100 }),
+              ]
+            : [];
+        return Response.json(columnsPayload(path, extras));
+      }
+      if (url.startsWith("/api/ls?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        return Response.json(makeDir(path, [makeEntry(`${path}/readme.md`)]));
       }
       if (url === "/api/favorites" || url === "/api/s/nas/favorites") {
         return Response.json({ favorites: [] });
@@ -502,27 +511,61 @@ describe("unified workspace controller", () => {
 
     const unmount = ctrl.mount();
     try {
-      await expect.poll(() => ctrl.store.get().cols.activePath, { timeout: 1000 }).toBe("/home");
+      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/home");
       expect(harness.fakeWindow.listenerCount("popstate")).toBe(1);
 
       // Both local and already-connected NAS clipbox items finish refreshing without aborting each other
       await expect
-        .poll(() => ctrl.clipboxStore.get().every((item) => item.entry !== null), { timeout: 1000 })
+        .poll(() => ctrl.clipbox.store.get().every((item) => item.entry !== null), {
+          timeout: 1000,
+        })
         .toBe(true);
 
-      // Prefs update is preserved across server switches
+      // Toggling dotfiles & sort runs synchronously client-side with 0 HTTP requests
+      const reqCountBeforePrefs = requestedUrls.length;
       ctrl.actions.setShowHidden(false);
-      await expect
-        .poll(() => requestedUrls.some((u) => u.includes("hidden=0")), { timeout: 1000 })
-        .toBe(true);
-
-      // Switching to NAS pushes the resolved URL once (no intermediate pathless ?server=nas push)
-      await ctrl.actions.switchServer("nas");
-      expect(harness.pushHistory).toEqual(["http://127.0.0.1:10101/?path=%2Fsrv%2Fapp&server=nas"]);
-      await expect.poll(() => ctrl.store.get().cols.activePath, { timeout: 1000 }).toBe("/srv/app");
+      ctrl.actions.setSortBy("size");
+      expect(requestedUrls.length).toBe(reqCountBeforePrefs);
+      const homeCol = ctrl.dirCache.getDir("local", "/home")!;
       expect(
-        requestedUrls.some((u) => u.startsWith("/api/s/nas/columns?") && u.includes("hidden=0")),
-      ).toBe(true);
+        getColumnVisibleEntries(homeCol, {}, ctrl.nav.store.get().prefs).map((e) => e.name),
+      ).toEqual(["docs", "a.txt"]);
+
+      // Opening a dotfolder then hiding dotfiles collapses synchronously with 0 HTTP requests
+      ctrl.actions.setShowHidden(true);
+      await ctrl.actions.openEntry(makeEntry("/home/.git", { kind: "dir" }), 1, "single");
+      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home", "/home/.git"]);
+      const reqsBeforeHideDotdir = requestedUrls.length;
+      ctrl.actions.setShowHidden(false);
+      expect(requestedUrls.length).toBe(reqsBeforeHideDotdir);
+      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home"]);
+      expect(ctrl.nav.store.get().activePath).toBe("/home");
+      expect(ctrl.nav.store.get().focusedPath).toBeNull();
+
+      // Opening a folder once caches it; revisiting serves instantly with 0 extra /api/ls requests
+      const docsEntry = makeEntry("/home/docs", { kind: "dir" });
+      await ctrl.actions.openEntry(docsEntry, 1, "single");
+      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home", "/home/docs"]);
+      const lsCallsAfterFirstOpen = requestedUrls.filter((u) => u.startsWith("/api/ls?")).length;
+      expect(lsCallsAfterFirstOpen).toBe(2);
+
+      await ctrl.actions.openEntry(makeEntry("/home/a.txt"), 1, "single");
+      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home"]);
+      await ctrl.actions.openEntry(docsEntry, 1, "single");
+      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home", "/home/docs"]);
+      expect(requestedUrls.filter((u) => u.startsWith("/api/ls?")).length).toBe(2);
+
+      // Switching to NAS pushes the resolved URL once and preserves client prefs
+      await ctrl.actions.switchServer("nas");
+      expect(harness.pushHistory.at(-1)).toBe(
+        "http://127.0.0.1:10101/?path=%2Fsrv%2Fapp&server=nas",
+      );
+      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/srv/app");
+      expect(ctrl.nav.store.get().prefs).toEqual({
+        showHidden: false,
+        sortBy: "size",
+        sortDir: "asc",
+      });
 
       const nasSocket = harness.sockets.at(-1)!;
       expect(nasSocket.sent.at(-1)).toBe(
@@ -537,15 +580,19 @@ describe("unified workspace controller", () => {
       // Remote WS close marks wsConnected false and refreshes server status
       nasStatus = { ...nasStatus, status: "error", error: "tunnel lost" };
       nasSocket.close();
-      await expect.poll(() => ctrl.store.get().wsConnected, { timeout: 1000 }).toBe(false);
+      await expect.poll(() => ctrl.session.store.get().wsConnected, { timeout: 1000 }).toBe(false);
       await expect
-        .poll(() => ctrl.store.get().servers.find((s) => s.id === "nas")?.status, { timeout: 1000 })
+        .poll(() => ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status, {
+          timeout: 1000,
+        })
         .toBe("error");
 
-      // Switching back to Local restores lastPathByServer (/home)
+      // Switching back to Local restores lastPathByServer (/home/docs)
       await ctrl.actions.switchServer("local");
-      expect(harness.pushHistory.at(-1)).toBe("http://127.0.0.1:10101/?path=%2Fhome");
-      await expect.poll(() => ctrl.store.get().cols.activePath, { timeout: 1000 }).toBe("/home");
+      expect(harness.pushHistory.at(-1)).toBe("http://127.0.0.1:10101/?path=%2Fhome%2Fdocs");
+      await expect
+        .poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 })
+        .toBe("/home/docs");
     } finally {
       unmount();
       harness.cleanup();
@@ -630,20 +677,25 @@ describe("unified workspace controller", () => {
     try {
       // Initial remote connect fails; retrying must still load nas.defaultPath (/srv/app)
       await expect
-        .poll(() => ctrl.store.get().servers.find((s) => s.id === "nas")?.status, { timeout: 1000 })
+        .poll(() => ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status, {
+          timeout: 1000,
+        })
         .toBe("error");
       await ctrl.actions.reconnectServer();
-      await expect.poll(() => ctrl.store.get().cols.activePath, { timeout: 1000 }).toBe("/srv/app");
+      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/srv/app");
 
       // Remote tunnel disconnects -> server state returns to disconnected
       harness.sockets.at(-1)!.close();
       await expect
-        .poll(() => ctrl.store.get().servers.find((s) => s.id === "nas")?.status, { timeout: 1000 })
+        .poll(() => ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status, {
+          timeout: 1000,
+        })
         .toBe("disconnected");
 
-      // Switch to Local, then apply a delayed NAS mutation: must update NAS clipbox without hijacking Local columns
+      // Switch to Local, then apply a delayed NAS mutation: must update NAS clipbox, evict removed subtree, and mark parent stale without hijacking Local
       await ctrl.actions.switchServer("local");
-      await expect.poll(() => ctrl.store.get().cols.activePath, { timeout: 1000 }).toBe("/");
+      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/");
+      ctrl.dirCache.seedDir("nas", makeDir("/srv/app/old.txt"));
       await ctrl.actions.applyMutation(
         {
           dirs: ["/srv/app"],
@@ -652,32 +704,38 @@ describe("unified workspace controller", () => {
         },
         "nas",
       );
-      expect(ctrl.store.get().serverId).toBe("local");
-      expect(ctrl.store.get().cols.activePath).toBe("/");
-      expect(ctrl.clipboxStore.get()[0]?.path).toBe("/srv/app/renamed.txt");
+      expect(ctrl.session.store.get().serverId).toBe("local");
+      expect(ctrl.nav.store.get().activePath).toBe("/");
+      expect(ctrl.clipbox.store.get()[0]?.path).toBe("/srv/app/renamed.txt");
+      expect(ctrl.dirCache.isStale("nas", "/srv/app")).toBe(true);
+      expect(ctrl.dirCache.getDir("nas", "/srv/app/old.txt")).toBeUndefined();
 
       // Aborting an in-flight SSH connect on switch rolls NAS status back from connecting
       holdConnect = true;
       const switchNas = ctrl.actions.switchServer("nas");
       await expect
-        .poll(() => ctrl.store.get().servers.find((s) => s.id === "nas")?.status, { timeout: 1000 })
+        .poll(() => ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status, {
+          timeout: 1000,
+        })
         .toBe("connecting");
       await ctrl.actions.switchServer("local");
       await switchNas;
       expect(connectAborted).toBe(true);
-      expect(ctrl.store.get().servers.find((s) => s.id === "nas")?.status).toBe("disconnected");
+      expect(ctrl.session.store.get().servers.find((s) => s.id === "nas")?.status).toBe(
+        "disconnected",
+      );
 
       // Same-server and cross-server popstate use the single listener cleanly
       harness.setHref("http://127.0.0.1:10101/?path=%2Fetc");
       harness.fakeWindow.dispatch("popstate");
-      await expect.poll(() => ctrl.store.get().cols.activePath, { timeout: 1000 }).toBe("/etc");
+      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/etc");
 
       harness.setHref("http://127.0.0.1:10101/?server=nas&path=%2Fsrv%2Fsub");
       harness.fakeWindow.dispatch("popstate");
       await expect.poll(() => releaseConnect !== null, { timeout: 1000 }).toBe(true);
       releaseConnect!();
-      await expect.poll(() => ctrl.store.get().cols.activePath, { timeout: 1000 }).toBe("/srv/sub");
-      expect(ctrl.store.get().serverId).toBe("nas");
+      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/srv/sub");
+      expect(ctrl.session.store.get().serverId).toBe("nas");
     } finally {
       unmount();
       harness.cleanup();
