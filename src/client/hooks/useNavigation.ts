@@ -47,6 +47,7 @@ import {
   reconcileSelectionToColumns,
   resetSelection,
   resolveHiddenToggle,
+  selectAllPaths,
   stepFocusSelection,
   toggleSelectionPath,
   type SelectionState,
@@ -795,6 +796,19 @@ export function createNavigationController(deps: {
     }));
   };
 
+  const selectAll = (colPath?: string) => {
+    const cur = store.get();
+    const col = colPath
+      ? cur.columns.find((c) => c.path === colPath)
+      : cur.columns[activeColIdx(cur)];
+    if (!col || col.error) return;
+    if (getColumnFilter(cur.filters, col.path).length > 0) return;
+    const paths = visibleEntries(col, cur).map((e) => e.path);
+    if (paths.length === 0) return;
+    const selection = selectAllPaths(cur.selection, paths, cursor.focusedPath);
+    if (selection !== cur.selection) commitCursor((c) => ({ ...c, selection }));
+  };
+
   const setInspectFolder = (next: FsEntry | null) => {
     if (next) seedCachedEntry(queryClient, deps.getServerId(), next);
     const nextPath = next?.path ?? null;
@@ -942,6 +956,7 @@ export function createNavigationController(deps: {
       resetSelectionToFocused,
       toggleSelectPathInColumn,
       setSelection,
+      selectAll,
       navigateTo: (targetPath: string, opts?: { replace?: boolean }) =>
         loadChain(targetPath, { clearFilter: true, replaceUrl: opts?.replace }),
       refreshAll: () => {

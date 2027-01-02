@@ -14,6 +14,7 @@ import {
   IconBoxMinus,
   IconBoxPlus,
   IconChartActivity,
+  IconCheckList,
   IconCircleInfo,
   IconCloudUpload,
   IconCopy,
@@ -71,6 +72,7 @@ import type { SelectMode } from "./store";
 export const COMMAND_KBDS = {
   palette: "⌘K",
   search: "⌘F",
+  selectAll: "⌘A",
   toggleHidden: "⌘.",
   delete: "⌫",
   escape: "Esc",
@@ -120,6 +122,7 @@ export interface CommandActions {
   clearFilter: () => void;
   closeInspector: () => void;
   clearSelection: () => void;
+  selectAll?: () => void;
   openFavorites: () => void;
   openClipbox: () => void;
   openActivities?: () => void;
@@ -148,6 +151,7 @@ export interface CommandState {
   inspectFolder: FsEntry | null;
   focused: FsEntry | null;
   selectedPaths: readonly string[];
+  canSelectAll?: boolean;
 }
 
 const EMPTY_GROUPS: CommandGroup[] = [];
@@ -350,6 +354,18 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
   const selectionReset = focused
     ? selectedPaths.length === 1 && selectedPaths[0] === focused.path
     : selectedPaths.length === 0;
+  const visibleCount = column
+    ? showHidden
+      ? column.entries.length
+      : column.entries.filter((e) => !e.isHidden).length
+    : 0;
+  const showSelectAll = Boolean(
+    actions.selectAll &&
+    column &&
+    !column.error &&
+    filter.length === 0 &&
+    (state.canSelectAll ?? (visibleCount > 0 && state.batchSelectedEntries.length < visibleCount)),
+  );
 
   if (filter.length > 0) {
     commands.push({
@@ -374,6 +390,20 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       kbd: COMMAND_KBDS.escape,
       keywords: ["inspector", "close", "info"],
       run: actions.closeInspector,
+    });
+  }
+
+  if (showSelectAll) {
+    commands.push({
+      id: "global.select-all",
+      scope: "global",
+      section: "state",
+      label: "Select All",
+      icon: <IconCheckList size="xs" />,
+      hint: column!.name,
+      kbd: COMMAND_KBDS.selectAll,
+      keywords: ["select all", "all", "batch"],
+      run: actions.selectAll!,
     });
   }
 
@@ -983,6 +1013,7 @@ export function useCommandRegistry(
     inspectFolder,
     focused,
     selectedPaths,
+    canSelectAll,
   } = state;
 
   const paletteGroups = useMemo<CommandGroup[]>(() => {
@@ -1005,6 +1036,7 @@ export function useCommandRegistry(
         inspectFolder,
         focused,
         selectedPaths,
+        canSelectAll,
       },
       actions,
     ).groups;
@@ -1014,6 +1046,7 @@ export function useCommandRegistry(
     activeColumn,
     activitiesCount,
     batchSelectedEntries,
+    canSelectAll,
     clipbox,
     favorites,
     favoritePaths,

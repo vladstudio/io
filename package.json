@@ -25,7 +25,7 @@
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-hotkeys-hook": "^5.4.0",
-    "vui": "github:vladstudio/vui#46f6de26246210cc1595f49454ef7c692c939648"
+    "vui": "github:vladstudio/vui#878477c3c7a379fb6aea1bc0b89a5ce01755b1b0"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

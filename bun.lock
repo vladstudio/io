@@ -10,7 +10,7 @@
         "react": "^19.2.8",
         "react-dom": "^19.2.8",
         "react-hotkeys-hook": "^5.4.0",
-        "vui": "github:vladstudio/vui#46f6de26246210cc1595f49454ef7c692c939648",
+        "vui": "github:vladstudio/vui#878477c3c7a379fb6aea1bc0b89a5ce01755b1b0",
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
@@ -173,6 +173,6 @@
 
     "use-sync-external-store": ["use-sync-external-store@1.7.0", "", { "peerDependencies": { "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0" } }, "sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A=="],
 
-    "vui": ["vui@github:vladstudio/vui#46f6de2", { "dependencies": { "@base-ui/react": "^1.10.0", "@pierre/highlights": "^0.7.0", "@tanstack/react-virtual": "^3.15.4", "date-fns": "^4.4.0", "dompurify": "^3.5.2", "marked": "^17.0.6", "marked-react": "^4.0.0", "react-movable": "^3.4.1", "torph": "0.2.0" }, "peerDependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" } }, "vladstudio-vui-46f6de2", "sha512-VyJcI3e6urSmHyLJooDnfrAPDbLqgJlUnYncA9irebarOQUMejNeqbroadnMwN3pe0GMat3HqaIC6SmJTUxf9g=="],
+    "vui": ["vui@github:vladstudio/vui#878477c", { "dependencies": { "@base-ui/react": "^1.10.0", "@pierre/highlights": "^0.7.0", "@tanstack/react-virtual": "^3.15.4", "date-fns": "^4.4.0", "dompurify": "^3.5.2", "marked": "^17.0.6", "marked-react": "^4.0.0", "react-movable": "^3.4.1", "torph": "0.2.0" }, "peerDependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" } }, "vladstudio-vui-878477c", "sha512-R6anoHc7rvy54C1WSf6pUxQS3EfebFBnuaflawCxV2G6bsU6mA0enV9V5mmbOy4qOg8+To9EQdYPN/lx3pY54g=="],
   }
 }

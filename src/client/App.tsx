@@ -54,8 +54,28 @@ function isInOverlay(e: KeyboardEvent): boolean {
   return Boolean(
     (e.target as HTMLElement | null)?.closest?.(
       '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+    ) ||
+    document.querySelector(
+      '[role="menu"][data-open], [role="dialog"][data-open], [role="alertdialog"][data-open], [role="listbox"][data-open]',
     ),
   );
+}
+
+function isInspectorTarget(target: EventTarget | null): boolean {
+  if (target instanceof Element && target.closest("[data-io-inspector]")) {
+    return true;
+  }
+  if (!target || target === document.body || target === document.documentElement) {
+    const sel = typeof window !== "undefined" ? window.getSelection() : null;
+    if (!sel || sel.rangeCount === 0) return false;
+    const inInspector = (node: Node | null) => {
+      if (!node || !node.isConnected) return false;
+      const el = node instanceof Element ? node : node.parentElement;
+      return Boolean(el?.closest("[data-io-inspector]"));
+    };
+    return inInspector(sel.anchorNode) || inInspector(sel.focusNode);
+  }
+  return false;
 }
 
 function isInBlockingOverlayForPalette(e: KeyboardEvent): boolean {
@@ -154,7 +174,6 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   }, [activities.length, activitiesOpen]);
 
   const trackRef = useRef<HTMLDivElement>(null);
-  const hasScrolledRef = useRef(false);
   const pendingFocusPathRef = useRef<string | null>(null);
   const navFocusSeqRef = useRef(0);
   const focusedPathRef = useRef<string | null>(null);
@@ -197,17 +216,6 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     setSelectMode(false);
   }, [mobileLeafPath]);
 
-  const columnKey = `${columns.length}:${focused?.path ?? ""}:${inspectorEntry?.path ?? ""}`;
-
-  useEffect(() => {
-    if (isMobile || !columns.length) return;
-    const viewport = trackRef.current?.closest(".scroll-area-viewport");
-    if (!viewport) return;
-    const behavior = hasScrolledRef.current ? "smooth" : "instant";
-    hasScrolledRef.current = true;
-    viewport.scrollTo({ left: viewport.scrollWidth, behavior });
-  }, [columnKey, isMobile, columns.length]);
-
   const navigateToPath = useCallback(
     (targetPath: string, opts?: { replace?: boolean }) => {
       const shouldFocus = !isMobile;
@@ -217,6 +225,11 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         if (!shouldFocus || !committed || focusSeq !== navFocusSeqRef.current) return;
         requestAnimationFrame(() => {
           if (focusSeq !== navFocusSeqRef.current) return;
+          const viewport = trackRef.current?.closest<HTMLElement>(".scroll-area-viewport");
+          if (viewport) {
+            viewport.scrollLeft = viewport.scrollWidth;
+            viewport.dispatchEvent(new Event("scroll"));
+          }
           const focusedEl = document.querySelector<HTMLElement>(
             "[data-io-columns] button[data-io-entry][data-io-focused]",
           );
@@ -295,6 +308,30 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
 
   const effectiveActiveColumn = isMobile ? mobileView.activeColumn : activeColumn;
   const effectiveActiveColIdx = isMobile ? mobileView.activeColIdx : activeContext.colIdx;
+  const effectiveActiveEntries = useMemo(
+    () => (effectiveActiveColIdx >= 0 ? (visibleEntriesByCol[effectiveActiveColIdx] ?? []) : []),
+    [effectiveActiveColIdx, visibleEntriesByCol],
+  );
+  const effectiveFilter = isMobile ? mobileView.filter : filter;
+  const effectiveSelectedEntries = isMobile
+    ? mobileView.batchSelectedEntries
+    : batchSelectedEntries;
+  const canSelectAllInView = Boolean(
+    effectiveActiveColumn &&
+    !effectiveActiveColumn.error &&
+    (!isMobile || !inspectorEntry) &&
+    effectiveFilter.length === 0 &&
+    effectiveActiveEntries.length > 0,
+  );
+  const canSelectAll =
+    canSelectAllInView &&
+    ((isMobile && !selectMode) || effectiveSelectedEntries.length < effectiveActiveEntries.length);
+
+  const selectAllInActiveColumn = useCallback(() => {
+    if (!canSelectAllInView || !effectiveActiveColumn) return;
+    if (isMobile) setSelectMode(true);
+    navActions.selectAll(effectiveActiveColumn.path);
+  }, [canSelectAllInView, effectiveActiveColumn, isMobile, navActions]);
 
   const commandActions = useMemo<CommandActions>(
     () => ({
@@ -328,6 +365,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       clearSelection: isMobile
         ? () => navActions.setSelection([])
         : navActions.resetSelectionToFocused,
+      selectAll: selectAllInActiveColumn,
       openFavorites: () => {
         void favActions.refreshFavorites();
         setFavoritesOpen(true);
@@ -351,6 +389,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       isMobile,
       navActions,
       navigateToPath,
+      selectAllInActiveColumn,
       selectEntry,
       serverId,
       sessionActions,
@@ -379,6 +418,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       inspectFolder,
       focused: isMobile ? mobileView.focused : focused,
       selectedPaths: isMobile ? mobileView.selectedPaths : selectedPaths,
+      canSelectAll,
     },
     commandActions,
     paletteOpen,
@@ -449,6 +489,25 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       enableOnFormTags: ["INPUT"],
       preventDefault: true,
       ignoreEventWhen: isInOverlay,
+    },
+  );
+
+  useHotkeys(
+    "mod+a",
+    (ev) => {
+      if (ev.repeat || !canSelectAllInView) return;
+      selectAllInActiveColumn();
+    },
+    {
+      enabled:
+        columns.length > 0 &&
+        !isServerBlocked &&
+        !overlayOpen &&
+        (!isMobile || !inspectorEntry) &&
+        (canSelectAllInView || (!isMobile && effectiveFilter.length > 0)),
+      preventDefault: true,
+      ignoreEventWhen: (ev) =>
+        isInOverlay(ev) || isInspectorTarget(ev.target) || ev.defaultPrevented,
     },
   );
 
@@ -730,7 +789,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
                 defaultSize: "2fr",
                 min_w: 14,
                 content: (
-                  <ScrollArea orientation="horizontal" fade={false}>
+                  <ScrollArea orientation="horizontal" fade={false} stickToRight>
                     <Group
                       ref={trackRef}
                       isMax

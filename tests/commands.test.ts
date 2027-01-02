@@ -654,4 +654,64 @@ describe("command registry", () => {
     );
     expect(disconnectedCmds.byId.has("global.reconnect-server")).toBe(true);
   });
+
+  test("exposes global.select-all only when relevant and dispatches selectAll", () => {
+    const { actions } = makeRecorder();
+    let selectAllCalls = 0;
+    const wiredActions: CommandActions = {
+      ...actions,
+      selectAll: () => {
+        selectAllCalls += 1;
+      },
+    };
+    const dotfile = makeEntry("/src/.env");
+    const a = makeEntry("/src/a.ts");
+    const b = makeEntry("/src/b.ts");
+    const col = makeDir("/src", [dotfile, a, b]);
+
+    const ready = buildCommands(
+      makeState({
+        activeColumn: col,
+        activeColIdx: 1,
+        batchSelectedEntries: [a],
+        focused: a,
+        selectedPaths: [a.path],
+      }),
+      wiredActions,
+    );
+    const cmd = ready.byId.get("global.select-all");
+    expect(cmd?.kbd).toBe(COMMAND_KBDS.selectAll);
+    expect(ready.run("global.select-all")).toBe(true);
+    expect(selectAllCalls).toBe(1);
+
+    // Hidden when filtering is active, when all visible entries are selected, on error, or when disabled
+    const filtered = buildCommands(
+      makeState({ activeColumn: col, filter: "a", batchSelectedEntries: [a] }),
+      wiredActions,
+    );
+    expect(filtered.byId.has("global.select-all")).toBe(false);
+
+    const allVisibleSelected = buildCommands(
+      makeState({
+        activeColumn: col,
+        showHidden: false,
+        batchSelectedEntries: [a, b],
+        selectedPaths: [a.path, b.path],
+      }),
+      wiredActions,
+    );
+    expect(allVisibleSelected.byId.has("global.select-all")).toBe(false);
+
+    const errCol = buildCommands(
+      makeState({ activeColumn: makeDir("/src", [], "Permission denied") }),
+      wiredActions,
+    );
+    expect(errCol.byId.has("global.select-all")).toBe(false);
+
+    const blocked = buildCommands(
+      makeState({ activeColumn: col, canSelectAll: false }),
+      wiredActions,
+    );
+    expect(blocked.byId.has("global.select-all")).toBe(false);
+  });
 });

@@ -874,4 +874,100 @@ describe("unified workspace controller", () => {
       harness.cleanup();
     }
   });
+
+  test("selectAll selects visible entries in active panel and skips filtered or error columns", async () => {
+    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome%2Fa.txt");
+    const homeEntries = [
+      makeEntry("/home/.env"),
+      makeEntry("/home/docs", { kind: "dir" }),
+      makeEntry("/home/a.txt", { size: 10 }),
+      makeEntry("/home/b.txt", { size: 20 }),
+    ];
+
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/servers") {
+        return Promise.resolve(
+          Response.json({
+            servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
+          }),
+        );
+      }
+      if (url.startsWith("/api/columns?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        if (path === "/locked/item") {
+          return Promise.resolve(
+            Response.json({
+              activePath: path,
+              selected: makeEntry(path),
+              columns: [
+                makeDir("/", [makeEntry("/locked", { kind: "dir" })]),
+                makeDir("/locked", [], "Permission denied"),
+              ],
+            } satisfies ColumnsResponse),
+          );
+        }
+        return Promise.resolve(
+          Response.json({
+            activePath: "/home/a.txt",
+            selected: homeEntries[2]!,
+            columns: [
+              makeDir("/", [makeEntry("/home", { kind: "dir" })]),
+              makeDir("/home", homeEntries),
+            ],
+          } satisfies ColumnsResponse),
+        );
+      }
+      if (url === "/api/favorites") {
+        return Promise.resolve(Response.json({ favorites: [] }));
+      }
+      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
+    }) as typeof fetch;
+
+    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
+    const unmount = ctrl.mount();
+    try {
+      await expect
+        .poll(() => ctrl.nav.store.get().focused?.path, { timeout: 1000 })
+        .toBe("/home/a.txt");
+
+      // Respects hidden-files preference and preserves focused item
+      ctrl.actions.setShowHidden(false);
+      ctrl.actions.selectAll();
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
+        "/home/docs",
+        "/home/a.txt",
+        "/home/b.txt",
+      ]);
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/a.txt");
+
+      // Esc / resetSelectionToFocused returns selection back to focused entry
+      ctrl.actions.resetSelectionToFocused();
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/a.txt"]);
+
+      // Skips when the target column has an active filter
+      ctrl.actions.setFilter("b");
+      ctrl.actions.selectAll();
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/b.txt"]);
+      ctrl.actions.clearFilter();
+
+      // Re-showing dotfiles includes them in selectAll
+      ctrl.actions.setShowHidden(true);
+      ctrl.actions.selectAll();
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
+        "/home/docs",
+        "/home/.env",
+        "/home/a.txt",
+        "/home/b.txt",
+      ]);
+
+      // Skips columns with inline errors
+      await ctrl.actions.navigateTo("/locked/item");
+      ctrl.actions.selectAll("/locked");
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/locked/item"]);
+    } finally {
+      unmount();
+      harness.cleanup();
+    }
+  });
 });

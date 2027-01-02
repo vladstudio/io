@@ -8,6 +8,7 @@ import {
   reconcileSelectionToColumns,
   resetSelection,
   resolveHiddenToggle,
+  selectAllPaths,
   stepFocusSelection,
   toggleSelectionPath,
 } from "../src/client/hooks/selection";
@@ -219,5 +220,36 @@ describe("selection & focus helpers", () => {
     expect(reconcileSelectionToColumns(resetSelection("/dir/.secret"), cols, visible)).toEqual(
       EMPTY,
     );
+  });
+
+  test("selectAllPaths selects all visible paths, preserves anchor, and is idempotent", () => {
+    expect(selectAllPaths(EMPTY, [], null)).toBe(EMPTY);
+
+    const fromFocused = selectAllPaths(resetSelection("/c"), ITEMS, "/c");
+    expect(fromFocused).toEqual({
+      selectedPaths: ITEMS,
+      anchorPath: "/c",
+      shiftBasePaths: null,
+    });
+    expect(selectAllPaths(fromFocused, ITEMS, "/c")).toBe(fromFocused);
+
+    // Null/external focus preserves existing valid anchor or falls back to first visible item
+    expect(
+      selectAllPaths(
+        { selectedPaths: ["/b"], anchorPath: "/b", shiftBasePaths: ["/b"] },
+        ITEMS,
+        null,
+      ),
+    ).toEqual({
+      selectedPaths: ITEMS,
+      anchorPath: "/b",
+      shiftBasePaths: null,
+    });
+
+    expect(selectAllPaths(EMPTY, ITEMS, "/")).toEqual({
+      selectedPaths: ITEMS,
+      anchorPath: "/a",
+      shiftBasePaths: null,
+    });
   });
 });

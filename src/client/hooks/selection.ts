@@ -108,6 +108,33 @@ export function expandShiftSelection(
   };
 }
 
+export function selectAllPaths(
+  state: SelectionState,
+  visiblePaths: string[],
+  focusedPath: string | null,
+): SelectionState {
+  if (visiblePaths.length === 0) return state;
+  if (
+    state.shiftBasePaths === null &&
+    state.selectedPaths.length === visiblePaths.length &&
+    state.selectedPaths.every((p, i) => p === visiblePaths[i])
+  ) {
+    return state;
+  }
+  const visibleSet = new Set(visiblePaths);
+  const anchorPath =
+    focusedPath && visibleSet.has(focusedPath)
+      ? focusedPath
+      : state.anchorPath && visibleSet.has(state.anchorPath)
+        ? state.anchorPath
+        : visiblePaths[0]!;
+  return {
+    selectedPaths: [...visiblePaths],
+    anchorPath,
+    shiftBasePaths: null,
+  };
+}
+
 export function pruneSelectionToFilter(
   state: SelectionState,
   visiblePaths: string[],
