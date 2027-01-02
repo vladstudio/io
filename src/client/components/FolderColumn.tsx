@@ -239,7 +239,9 @@ function BatchActionBar({
 
   return (
     <>
-      <Line />
+      <VGroup noShrink pad={["sm", "none"]}>
+        <Line />
+      </VGroup>
       <VGroup pad="sm" gap="xs" noShrink>
         <Group align="center" justify="between" gap="xs">
           <Text size="xs" isBold>
@@ -583,7 +585,9 @@ export const FolderColumn = ({
 
       {isMobile && (filterOpen || Boolean(filter)) && onFilterChange && (
         <>
-          <Line />
+          <VGroup noShrink pad={["sm", "none"]}>
+            <Line />
+          </VGroup>
           <Group pad={["xs", "sm"]} noShrink>
             <FilterInput
               ref={filterInputRef}
@@ -597,7 +601,9 @@ export const FolderColumn = ({
         </>
       )}
 
-      <Line />
+      <VGroup noShrink pad={["sm", "none"]}>
+        <Line />
+      </VGroup>
 
       <ScrollArea orientation="vertical" isMax min_h={0}>
         {column.error ? (

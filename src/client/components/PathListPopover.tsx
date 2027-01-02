@@ -225,7 +225,9 @@ const PathListPopover = <T extends PathEntry>({
           </Group>
         </Group>
 
-        <Line />
+        <VGroup noShrink pad={["sm", "none"]}>
+          <Line />
+        </VGroup>
 
         {isMobile && canFilter && (
           <>
@@ -237,7 +239,9 @@ const PathListPopover = <T extends PathEntry>({
                 onChange={setFilter}
               />
             </Group>
-            <Line />
+            <VGroup noShrink pad={["sm", "none"]}>
+              <Line />
+            </VGroup>
           </>
         )}
 
@@ -484,7 +488,9 @@ export const ClipboxPopover = ({
       footer={
         hasPasteActions ? (
           <>
-            <Line />
+            <VGroup noShrink pad={["sm", "none"]}>
+              <Line />
+            </VGroup>
             <Group pad="sm" gap="xs" justify="between" align="center" noShrink>
               <Group isMax min_w={0}>
                 <Text size="xs" kind="muted">

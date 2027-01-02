@@ -148,6 +148,7 @@ interface InspectorColumnProps {
   onBack?: () => void;
   getCommands?: () => Command[];
   onClose?: () => void;
+  onExpandedChange?: (expanded: boolean) => void;
   onEntryUpdated: (entry: FsEntry) => void;
 }
 
@@ -159,6 +160,7 @@ export const InspectorColumn = ({
   onBack,
   getCommands,
   onClose,
+  onExpandedChange,
   onEntryUpdated,
 }: InspectorColumnProps) => {
   const isDir = isDirEntry(entry);
@@ -467,7 +469,11 @@ export const InspectorColumn = ({
               <Button
                 kind="ghost"
                 size="xs"
-                onClick={() => setExpanded((prev) => !prev)}
+                onClick={() => {
+                  const next = !expanded;
+                  setExpanded(next);
+                  onExpandedChange?.(next);
+                }}
                 ariaLabel="Toggle preview width"
               >
                 {expanded ? (
@@ -502,7 +508,9 @@ export const InspectorColumn = ({
         </Group>
       </Group>
 
-      <Line />
+      <VGroup noShrink pad={["sm", "none"]}>
+        <Line />
+      </VGroup>
 
       {isDir ? (
         <ScrollArea orientation="vertical" isMax min_h={0}>
@@ -538,7 +546,9 @@ export const InspectorColumn = ({
         <>
           <EntryInfo entry={entry} className="io-info-scroll" />
 
-          <Line />
+          <VGroup noShrink pad={["sm", "none"]}>
+            <Line />
+          </VGroup>
 
           {entry.broken ? (
             <VGroup pad="md">
@@ -584,7 +594,9 @@ export const InspectorColumn = ({
                       Download
                     </Button>
                   </Group>
-                  <Line />
+                  <VGroup noShrink pad={["sm", "none"]}>
+                    <Line />
+                  </VGroup>
                 </>
               )}
               <iframe src={mediaSrc} title={entry.name} className="io-preview-frame" />

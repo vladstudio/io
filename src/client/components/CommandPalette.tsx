@@ -136,7 +136,9 @@ export const CommandPalette = ({ open, onOpenChange, groups }: CommandPalettePro
                 />
               </Group>
 
-              <Line />
+              <VGroup noShrink pad={["sm", "none"]}>
+                <Line />
+              </VGroup>
 
               <ScrollArea>
                 <VGroup pad="xs">

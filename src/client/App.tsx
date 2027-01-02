@@ -184,6 +184,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     if (activities.length === 0 && activitiesOpen) setActivitiesOpen(false);
   }, [activities.length, activitiesOpen]);
 
+  const [inspectorScrollTick, setInspectorScrollTick] = useState(0);
   const trackRef = useRef<HTMLDivElement>(null);
   const hasScrolledRef = useRef(false);
   const pendingFocusPathRef = useRef<string | null>(null);
@@ -228,7 +229,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     setSelectMode(false);
   }, [mobileLeafPath]);
 
-  const columnKey = `${columns.length}:${inspectorEntry?.path ?? focused?.path ?? ""}`;
+  const columnKey = `${columns.length}:${focused?.path ?? ""}:${inspectorEntry?.path ?? ""}:${inspectorScrollTick}`;
 
   useEffect(() => {
     if (isMobile || !columns.length) return;
@@ -565,6 +566,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       onBack={isMobile && mobileUpTarget ? handleMobileBack : undefined}
       getCommands={getInspectorCommands}
       onClose={!isMobile && inspectFolder ? closeInspector : undefined}
+      onExpandedChange={!isMobile ? () => setInspectorScrollTick((n) => n + 1) : undefined}
       onEntryUpdated={updateEntry}
     />
   ) : null;
@@ -661,7 +663,9 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         }}
       />
 
-      <Line />
+      <VGroup noShrink pad={["sm", "none"]}>
+        <Line />
+      </VGroup>
 
       {isServerConnecting ? (
         <VGroup isMax min_h={0} align="center" justify="center" pad="md">
@@ -743,37 +747,45 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
             ) : null)}
         </VGroup>
       ) : (
-        <ScrollArea orientation="horizontal" fade={false} data-io-columns="">
-          <Group ref={trackRef} isMax min_h={0} pad={["md", "sm"]} gap="sm" align="stretch">
-            {columns.map((col, index) => {
-              const isActiveCol = index === activeContext.colIdx;
-              const nextCol = columns[index + 1];
-              const colFilter = getColumnFilter(filters, col.path);
-              return (
-                <FolderColumn
-                  key={col.path}
-                  columnIndex={index}
-                  column={col}
-                  entries={visibleEntriesByCol[index] ?? col.entries}
-                  filter={colFilter || undefined}
-                  onFilterChange={colFilter ? (next) => !next && clearFilter(col.path) : undefined}
-                  nextColumnPath={nextCol?.path}
-                  focusedPath={focused?.path ?? null}
-                  selectedPaths={selectedPaths}
-                  tabTargetPath={isActiveCol ? focusTargetPath : undefined}
-                  pendingFocusPathRef={pendingFocusPathRef}
-                  isActive={isActiveCol}
-                  favoritePaths={favoritePaths}
-                  clipboxPaths={clipboxPaths}
-                  onSelectEntry={selectEntry}
-                  folderCommands={commands.folderFor}
-                  entryCommands={commands.selectedFor}
-                />
-              );
-            })}
-            {inspectorNode}
-          </Group>
-        </ScrollArea>
+        <Group isMax min_h={0} align="stretch" data-io-columns="">
+          <ScrollArea orientation="horizontal" fade={false}>
+            <Group ref={trackRef} isMax min_h={0} pad={["md", "sm"]} gap="sm" align="stretch">
+              {columns.map((col, index) => {
+                const isActiveCol = index === activeContext.colIdx;
+                const nextCol = columns[index + 1];
+                const colFilter = getColumnFilter(filters, col.path);
+                return (
+                  <FolderColumn
+                    key={col.path}
+                    columnIndex={index}
+                    column={col}
+                    entries={visibleEntriesByCol[index] ?? col.entries}
+                    filter={colFilter || undefined}
+                    onFilterChange={
+                      colFilter ? (next) => !next && clearFilter(col.path) : undefined
+                    }
+                    nextColumnPath={nextCol?.path}
+                    focusedPath={focused?.path ?? null}
+                    selectedPaths={selectedPaths}
+                    tabTargetPath={isActiveCol ? focusTargetPath : undefined}
+                    pendingFocusPathRef={pendingFocusPathRef}
+                    isActive={isActiveCol}
+                    favoritePaths={favoritePaths}
+                    clipboxPaths={clipboxPaths}
+                    onSelectEntry={selectEntry}
+                    folderCommands={commands.folderFor}
+                    entryCommands={commands.selectedFor}
+                  />
+                );
+              })}
+            </Group>
+          </ScrollArea>
+          {inspectorNode && (
+            <Group pad={["md", "sm"]} align="stretch" noShrink>
+              {inspectorNode}
+            </Group>
+          )}
+        </Group>
       )}
 
       <CommandPalette

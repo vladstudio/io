@@ -59,7 +59,9 @@ export const ActivitiesPopover = ({
           </Text>
         </Group>
 
-        <Line />
+        <VGroup noShrink pad={["sm", "none"]}>
+          <Line />
+        </VGroup>
 
         <VGroup pad="xs" gap="xs">
           {activities.map((item) => (

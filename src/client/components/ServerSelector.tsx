@@ -109,7 +109,9 @@ export const ServerSelector = ({
           </Tooltip>
         </Group>
 
-        <Line />
+        <VGroup noShrink pad={["sm", "none"]}>
+          <Line />
+        </VGroup>
 
         {configError && (
           <>
@@ -118,7 +120,9 @@ export const ServerSelector = ({
                 {configError}
               </Note>
             </VGroup>
-            <Line />
+            <VGroup noShrink pad={["sm", "none"]}>
+              <Line />
+            </VGroup>
           </>
         )}
 
@@ -196,7 +200,9 @@ export const ServerSelector = ({
 
         {hasOnlyLocal && (
           <>
-            <Line />
+            <VGroup noShrink pad={["sm", "none"]}>
+              <Line />
+            </VGroup>
             <Group pad={["xs", "md"]}>
               <Text size="xs" kind="muted">
                 Add SSH servers to ~/.io/config.json
