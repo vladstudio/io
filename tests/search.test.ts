@@ -231,6 +231,28 @@ describe("searchEntries filters, sorting, and /api/search", () => {
       `${base}/api/search?path=${encodeURIComponent(dir)}&subpath=escape-link&q=secret`,
     );
     expect(escapeRes.status).toBe(400);
+
+    // Trash directories are never searched even with showHidden & includeIgnored, while plain "Trash" elsewhere works
+    await mkdir(join(dir, ".Trash/sub"), { recursive: true });
+    await mkdir(join(dir, ".Trashes/501"), { recursive: true });
+    await mkdir(join(dir, ".Trash-1000"), { recursive: true });
+    await mkdir(join(dir, ".local/share/Trash/files"), { recursive: true });
+    await mkdir(join(dir, "docs/Trash"), { recursive: true });
+    await writeFile(join(dir, ".Trash/sub/trashed.png"), new Uint8Array(16));
+    await writeFile(join(dir, ".Trashes/501/trashed-vol.png"), new Uint8Array(16));
+    await writeFile(join(dir, ".Trash-1000/trashed-linux.png"), new Uint8Array(16));
+    await writeFile(join(dir, ".local/share/Trash/files/trashed-xdg.png"), new Uint8Array(16));
+    await writeFile(join(dir, "docs/Trash/kept.png"), new Uint8Array(16));
+
+    const trashCheck = await searchEntries(
+      dir,
+      { type: "image" },
+      { showHidden: true, includeIgnored: true },
+    );
+    expect(trashCheck.results.map((r) => r.name)).toEqual(["kept.png", "old.jpg", "recent.png"]);
+
+    const directTrash = await searchEntries(join(dir, ".Trash"), { q: "trashed" });
+    expect(directTrash.results).toEqual([]);
   });
 });
 
@@ -415,7 +437,6 @@ describe("AI search & filesystem Q&A (/api/ai/search)", () => {
                       function: {
                         name: "apply_file_filter",
                         arguments: JSON.stringify({
-                          label: "Images newer than 7 days",
                           type: "image",
                           newerThan: "7d",
                           sortBy: "mtime",
@@ -555,7 +576,7 @@ describe("AI search & filesystem Q&A (/api/ai/search)", () => {
     expect(filterBody.kind).toBe("filter");
     if (filterBody.kind === "filter") {
       expect(filterBody.query).toBe("type:image newer:7d sort:mtime-desc");
-      expect(filterBody.label).toBe("Images newer than 7 days");
+      expect("label" in filterBody).toBe(false);
       expect(filterBody.search.results.map((e) => e.name)).toEqual(["shot.png"]);
     }
 

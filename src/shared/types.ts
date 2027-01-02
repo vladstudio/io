@@ -133,7 +133,6 @@ export type AiSearchResponse =
   | {
       kind: "filter";
       query: string;
-      label?: string;
       filter: SearchFilter;
       search: SearchResponse;
     }

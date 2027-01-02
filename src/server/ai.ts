@@ -123,7 +123,7 @@ function createAiTarget(
   };
 }
 
-function parseFilterArgs(args: Record<string, unknown>): { filter: SearchFilter; label?: string } {
+function parseFilterArgs(args: Record<string, unknown>): SearchFilter {
   const filter: SearchFilter = {};
   if (typeof args.q === "string" && args.q.trim()) filter.q = args.q.trim();
   if (typeof args.subpath === "string") {
@@ -171,8 +171,7 @@ function parseFilterArgs(args: Record<string, unknown>): { filter: SearchFilter;
   if (typeof args.hidden === "boolean") filter.hidden = args.hidden;
   if (typeof args.ignored === "boolean") filter.ignored = args.ignored;
 
-  const label = typeof args.label === "string" && args.label.trim() ? args.label.trim() : undefined;
-  return { filter, label };
+  return filter;
 }
 
 function summarizeEntryForAi(entry: FsEntry) {
@@ -233,11 +232,7 @@ const TOOLS = [
         "Use immediately when the user wants to find or filter files/folders by metadata (type, extension, date, size, filename, text content, sort). Do not use for open-ended questions that require reading/explaining files.",
       parameters: {
         type: "object",
-        properties: {
-          label: { type: "string", description: "Short label for this search (3-6 words)" },
-          ...FILTER_PROPERTIES,
-        },
-        required: ["label"],
+        properties: FILTER_PROPERTIES,
       },
     },
   },
@@ -518,7 +513,7 @@ export async function runAiSearch(
       }
 
       if (call.function.name === "apply_file_filter") {
-        const { filter, label } = parseFilterArgs(args);
+        const filter = parseFilterArgs(args);
         if (hasSearchCriteria(filter)) {
           const search = await target.search(
             rootDir,
@@ -530,7 +525,6 @@ export async function runAiSearch(
           return {
             kind: "filter",
             query: query || prompt,
-            ...(label && { label }),
             filter,
             search,
           };
@@ -589,7 +583,7 @@ export async function runAiSearch(
             rootDir,
             typeof args.path === "string" ? args.path : undefined,
           );
-          const { filter } = parseFilterArgs(args);
+          const filter = parseFilterArgs(args);
           const searchRes = await target.search(
             dir,
             filter,

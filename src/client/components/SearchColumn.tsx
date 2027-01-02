@@ -5,6 +5,7 @@ import {
   ContextMenu,
   ContextMenuItem,
   ContextMenuSeparator,
+  Dialog,
   Group,
   IconBookmark,
   IconBookmarkPlus,
@@ -52,7 +53,7 @@ import {
   type SearchResponse,
 } from "../../shared/types";
 import { renderCommandMenuItems, type Command } from "../commands";
-import { EntryIcon, EntryRowLabel } from "../fileIcon";
+import { EntryIcon } from "../fileIcon";
 import { fetchJson, isAbortError, postJson } from "../hooks/useActivities";
 import type { SearchSession, SearchSessionPatch } from "../hooks/useNavigation";
 import type { SelectMode } from "../store";
@@ -286,7 +287,9 @@ export const SearchColumn = ({
   const [error, setError] = useState<string | null>(null);
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveName, setSaveName] = useState("");
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [promptLabel, setPromptLabel] = useState<{ text: string; ai: boolean } | null>(null);
 
   const [rowMenuHandle] = useState(() => createMenuHandle<FsEntry>());
   const panelRef = useRef<HTMLDivElement>(null);
@@ -295,6 +298,7 @@ export const SearchColumn = ({
   const skipSearchForQueryRef = useRef<string | null>(null);
   const completedSearchKeyRef = useRef<string | null>(null);
   const triggeredAiSeqRef = useRef(0);
+  const prevRefreshSeqRef = useRef(refreshSeq);
   const suggestedLabelRef = useRef<string | null>(null);
   const onResultsChangeRef = useRef(onResultsChange);
   onResultsChangeRef.current = onResultsChange;
@@ -354,6 +358,8 @@ export const SearchColumn = ({
     setSearchData(null);
     setError(null);
     setSaveOpen(false);
+    setSaveError(null);
+    setPromptLabel(null);
     completedSearchKeyRef.current = null;
     suggestedLabelRef.current = null;
   }, [serverId, rootPath]);
@@ -391,7 +397,8 @@ export const SearchColumn = ({
       if (ac.signal.aborted) return;
 
       if (res.kind === "filter") {
-        suggestedLabelRef.current = res.label ?? prompt;
+        suggestedLabelRef.current = prompt;
+        setPromptLabel({ text: prompt, ai: true });
         skipSearchForQueryRef.current = res.query;
         setAiAnswer(null);
         setSearchData(res.search);
@@ -404,6 +411,7 @@ export const SearchColumn = ({
         );
       } else {
         suggestedLabelRef.current = prompt;
+        setPromptLabel(null);
         setSearchData(null);
         setAiAnswer({ prompt, answer: res.answer, entries: res.entries });
         onUpdateSearch({ query: prompt, kind: "ai", regex: false }, { clearSelection: true });
@@ -435,6 +443,9 @@ export const SearchColumn = ({
 
   // Debounced deterministic search
   useEffect(() => {
+    const isRefresh = prevRefreshSeqRef.current !== refreshSeq;
+    prevRefreshSeqRef.current = refreshSeq;
+
     if (searchKind === "ai" || (!useRegex && aiAnswer && input.trim() === aiAnswer.prompt)) {
       return;
     }
@@ -453,7 +464,7 @@ export const SearchColumn = ({
       return;
     }
 
-    if (skipSearchForQueryRef.current === input && refreshSeq === 0) {
+    if (skipSearchForQueryRef.current === input && !isRefresh) {
       skipSearchForQueryRef.current = null;
       completedSearchKeyRef.current = searchKey;
       return;
@@ -461,7 +472,7 @@ export const SearchColumn = ({
     skipSearchForQueryRef.current = null;
 
     const ac = new AbortController();
-    const delay = refreshSeq > 0 ? 40 : 150;
+    const delay = isRefresh ? 40 : 400;
     const timer = setTimeout(async () => {
       if (regexError) {
         completedSearchKeyRef.current = null;
@@ -519,6 +530,8 @@ export const SearchColumn = ({
     const next = !useRegex;
     skipSearchForQueryRef.current = null;
     completedSearchKeyRef.current = null;
+    setPromptLabel(null);
+    suggestedLabelRef.current = null;
     if (next) {
       aiAbortRef.current?.abort();
       aiAbortRef.current = null;
@@ -536,19 +549,20 @@ export const SearchColumn = ({
     skipSearchForQueryRef.current = null;
     completedSearchKeyRef.current = null;
     suggestedLabelRef.current = null;
+    setPromptLabel(null);
     setAiLoading(false);
     setAiAnswer(null);
     setSearchData(null);
     setError(null);
     setSaveOpen(false);
+    setSaveError(null);
     onUpdateSearch({ query: "", kind: "filter" }, { clearSelection: true });
     onResultsChangeRef.current([]);
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
   const handleEscape = () => {
-    if (saveOpen) setSaveOpen(false);
-    else if (aiLoading) aiAbortRef.current?.abort();
+    if (aiLoading) aiAbortRef.current?.abort();
     else if (hasQuery || aiAnswer) clearAll();
     else onClose();
   };
@@ -557,15 +571,29 @@ export const SearchColumn = ({
     const defaultName =
       suggestedLabelRef.current || filterDescription || input.trim() || "Saved search";
     setSaveName(defaultName);
+    setSaveError(null);
     setSaveOpen(true);
+  };
+
+  const closeSaveDialog = () => {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    setSaveOpen(false);
+    setSaveError(null);
   };
 
   const submitSave = async () => {
     const trimmedName = saveName.trim();
+    if (!trimmedName) {
+      setSaveError("Name cannot be empty");
+      return;
+    }
     const isAiSave = Boolean(aiAnswer && !useRegex);
     const query = isAiSave ? aiAnswer!.prompt : input.trim();
-    if (!trimmedName || !query || saving) return;
+    if (!query || saving) return;
     setSaving(true);
+    setSaveError(null);
     const ok = await onSaveSearch({
       name: trimmedName,
       kind: isAiSave ? "ai" : "filter",
@@ -574,16 +602,22 @@ export const SearchColumn = ({
     });
     setSaving(false);
     if (ok) {
-      setSaveOpen(false);
+      closeSaveDialog();
       requestAnimationFrame(() => inputRef.current?.focus());
     }
   };
 
   const runSaved = (saved: SavedSearch) => {
     suggestedLabelRef.current = saved.name;
+    setPromptLabel(
+      saved.kind === "filter" && saved.name !== saved.query.trim()
+        ? { text: saved.name, ai: false }
+        : null,
+    );
     skipSearchForQueryRef.current = null;
     completedSearchKeyRef.current = null;
     setSaveOpen(false);
+    setSaveError(null);
     setError(null);
     if (saved.kind !== "ai") setAiAnswer(null);
     onRunSaved(saved);
@@ -661,7 +695,7 @@ export const SearchColumn = ({
       ref={panelRef}
       data-io-search-panel=""
       kind="default"
-      w={isMobile ? "full" : 16}
+      w={isMobile ? "full" : 12}
       isMax={isMobile}
       min_h={0}
       noShrink={!isMobile}
@@ -702,7 +736,7 @@ export const SearchColumn = ({
         </Group>
         <Group align="center" gap="xs" noShrink>
           {(searching || aiLoading) && <Spinner size="xs" />}
-          {canSave && !saveOpen && (
+          {canSave && (
             <Tooltip content="Save search">
               <Button kind="ghost" size="xs" ariaLabel="Save search" onClick={openSavePrompt}>
                 <IconBookmarkPlus size="xs" />
@@ -733,7 +767,14 @@ export const SearchColumn = ({
                 : "Name or *.glob..."
           }
           ariaLabel={`Search in ${rootPath}`}
-          state={[input, (next) => onUpdateSearch({ query: next, kind: "filter" })]}
+          state={[
+            input,
+            (next) => {
+              setPromptLabel(null);
+              suggestedLabelRef.current = null;
+              onUpdateSearch({ query: next, kind: "filter" });
+            },
+          ]}
           leftSlot={<IconMagnifier size="xs" kind="muted" />}
           rightSlot={
             <Group align="center" gap="xs" noShrink>
@@ -822,49 +863,13 @@ export const SearchColumn = ({
           }}
         />
 
-        {saveOpen && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitSave();
-            }}
-          >
-            <Group gap="xs" align="center">
-              <Input
-                autoFocus
-                size="xs"
-                placeholder="Name for saved search..."
-                ariaLabel="Saved search name"
-                state={[saveName, setSaveName]}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.stopPropagation();
-                    setSaveOpen(false);
-                    requestAnimationFrame(() => inputRef.current?.focus());
-                  }
-                }}
-              />
-              <Button kind="primary" size="xs" type="submit" isPending={saving}>
-                Save
-              </Button>
-              <Button
-                kind="ghost"
-                size="xs"
-                onClick={() => {
-                  setSaveOpen(false);
-                  requestAnimationFrame(() => inputRef.current?.focus());
-                }}
-              >
-                Cancel
-              </Button>
-            </Group>
-          </form>
-        )}
-
-        {filterDescription && (
-          <Group align="center" justify="between" gap="xs" pad={["none", "xs"]}>
+        {(promptLabel || filterDescription) && (
+          <Group align="center" gap="xs" pad={["none", "xs"]} min_w={0}>
+            {promptLabel?.ai && <IconSparkle size="xs" kind="accent" />}
             <Text size="xs" kind="accent">
-              <Truncate>{filterDescription}</Truncate>
+              <Truncate tooltip={!isMobile}>
+                {promptLabel ? promptLabel.text : filterDescription}
+              </Truncate>
             </Text>
           </Group>
         )}
@@ -950,12 +955,9 @@ export const SearchColumn = ({
                         ) : (
                           <IconBookmark size="xs" kind="muted" />
                         )}
-                        <EntryRowLabel
-                          name={saved.name}
-                          subPath={saved.regex ? `.* ${saved.query}` : saved.query}
-                          isMobile={isMobile}
-                          desktopSubMaxW={6}
-                        />
+                        <Text size="sm">
+                          <Truncate tooltip={!isMobile}>{saved.name}</Truncate>
+                        </Text>
                       </Group>
                     </Button>
                     <Group noShrink showOnBoundaryHover={!isMobile}>
@@ -1024,6 +1026,56 @@ export const SearchColumn = ({
           }
         </Menu>
       )}
+
+      <Dialog
+        state={[saveOpen, (open) => !open && !saving && closeSaveDialog()]}
+        header={
+          <Text size="md" isBold>
+            Save Search
+          </Text>
+        }
+        footer={
+          <Group gap="sm" justify="end">
+            <Button kind="bordered" onClick={closeSaveDialog} disabled={saving}>
+              Cancel
+            </Button>
+            <Button kind="primary" isPending={saving} onClick={() => void submitSave()}>
+              Save
+            </Button>
+          </Group>
+        }
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitSave();
+          }}
+        >
+          <VGroup gap="sm" min_w={0}>
+            <Input
+              autoFocus
+              size="sm"
+              label="Name"
+              placeholder="Name for saved search..."
+              state={[
+                saveName,
+                (next) => {
+                  setSaveName(next);
+                  if (saveError) setSaveError(null);
+                },
+              ]}
+            />
+            <Text size="xs" kind="muted" wrap="code">
+              {aiAnswer && !useRegex ? aiAnswer.prompt : `${useRegex ? ".* " : ""}${input.trim()}`}
+            </Text>
+            {saveError && (
+              <Note kind="danger" size="xs">
+                {saveError}
+              </Note>
+            )}
+          </VGroup>
+        </form>
+      </Dialog>
     </VCard>
   );
 };

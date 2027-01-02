@@ -1105,6 +1105,25 @@ const SEARCH_MAX_COLLECT_SORTED = 2000;
 const SEARCH_TIMEOUT_MS = 2000;
 const MAX_CONTENT_SEARCH_BYTES = 1024 * 1024;
 const SKIP_SEARCH_DIRS = new Set(["node_modules", ".git", "dist", "target", ".next"]);
+const TRASH_SEGMENT_RE = /^\.Trash(?:es|-\d+)?$/;
+
+function isTrashEntryName(parentDirPath: string, name: string): boolean {
+  return (
+    TRASH_SEGMENT_RE.test(name) || (name === "Trash" && parentDirPath.endsWith("/.local/share"))
+  );
+}
+
+function isTrashPath(targetPath: string): boolean {
+  const segs = targetPath.split("/");
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i]!;
+    if (TRASH_SEGMENT_RE.test(seg)) return true;
+    if (seg === "Trash" && segs[i - 1] === "share" && segs[i - 2] === ".local") {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface SearchOptions extends Omit<SearchFilter, "q"> {
   showHidden?: boolean;
@@ -1216,6 +1235,9 @@ export async function searchEntries(
   const maxResults = Math.min(Math.max(1, limit), SEARCH_MAX_RESULTS);
   const needsFullSort = sortBy !== "name" || sortDir !== "asc";
   const collectLimit = needsFullSort ? SEARCH_MAX_COLLECT_SORTED : maxResults;
+  if (isTrashPath(dir)) {
+    return { dir: baseDir, query, results: [], capped: false };
+  }
   const startedInsideSkipped = dir.split("/").some((seg) => SKIP_SEARCH_DIRS.has(seg));
 
   const matchesDirentPrefilter = (
@@ -1291,6 +1313,7 @@ export async function searchEntries(
     for (const d of dirents) {
       if (signal?.aborted) break;
       if (!showHidden && d.name.startsWith(".")) continue;
+      if (isTrashEntryName(current, d.name)) continue;
       if (!includeIgnored && !startedInsideSkipped && SKIP_SEARCH_DIRS.has(d.name)) continue;
       visited += 1;
       const fullPath = posix.join(current, d.name);
