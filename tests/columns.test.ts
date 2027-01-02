@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { createDirCache } from "../src/client/cache/dirCache";
 import { CLIPBOX_STORAGE_KEY } from "../src/client/clipbox";
 import { getColumnVisibleEntries } from "../src/client/hooks/columnFilters";
 import { resetSelection } from "../src/client/hooks/selection";
@@ -32,7 +31,7 @@ function makeDir(path: string, entries: FsEntry[] = [], error?: string): DirList
   return { path, name, parent, entries, error };
 }
 
-describe("store, dirCache, url & navigation transitions", () => {
+describe("store, url & navigation transitions", () => {
   test("createStore notifies on change, skips no-op updates, and supports unsubscribe", () => {
     const store = createStore({ count: 1 });
     let calls = 0;
@@ -50,79 +49,6 @@ describe("store, dirCache, url & navigation transitions", () => {
     unsub();
     store.set({ count: 3 });
     expect(calls).toBe(1);
-  });
-
-  test("dirCache patches entries atomically, syncs stat updates to parent, marks error listings stale, and evicts subtrees", () => {
-    const cache = createDirCache();
-    const stale = makeEntry("/dir/a.txt", { size: 10, mtimeMs: 1000 });
-    const fresh = makeEntry("/dir/a.txt", { size: 120, mtimeMs: 2000 });
-    const statUpdated = makeEntry("/dir/a.txt", { size: 150, mtimeMs: 3000 });
-    const rootEntry = makeEntry("/", { kind: "dir", mtimeMs: 500 });
-
-    cache.seedDir("local", makeDir("/dir", [stale]));
-    cache.seedDir("local", makeDir("/dir/sub", [makeEntry("/dir/sub/nested.txt")]));
-    cache.seedStat("local", rootEntry);
-
-    expect(cache.patchEntry("local", makeEntry("/other/z.txt"))).toBe(false);
-    expect(cache.patchEntry("local", fresh)).toBe(true);
-    expect(cache.lookupEntry("local", "/dir/a.txt")).toBe(fresh);
-    expect(cache.lookupEntry("local", "/")).toBe(rootEntry);
-    expect(cache.patchEntry("local", fresh)).toBe(false);
-
-    // seedStat must also refresh the parent directory listing so lookupEntry never returns stale metadata
-    cache.seedStat("local", statUpdated);
-    expect(cache.lookupEntry("local", "/dir/a.txt")).toBe(statUpdated);
-
-    // Error listings are never cached as fresh
-    cache.seedDir("local", makeDir("/denied", [], "Permission denied"));
-    expect(cache.isStale("local", "/denied")).toBe(true);
-
-    // evictSubtree removes deleted/renamed folder and nested cached descendants
-    cache.evictSubtree("local", ["/dir/sub"]);
-    expect(cache.getDir("local", "/dir/sub")).toBeUndefined();
-    expect(cache.getDir("local", "/dir")).toBeDefined();
-  });
-
-  test("dirCache deduplicates concurrent fetches, isolates single-caller aborts, and pins active dirs during LRU eviction", async () => {
-    const prevFetch = globalThis.fetch;
-    let lsCalls = 0;
-    let releaseLs: (() => void) | null = null;
-    globalThis.fetch = ((_input: RequestInfo | URL) => {
-      lsCalls += 1;
-      return new Promise<Response>((resolve) => {
-        releaseLs = () => resolve(Response.json(makeDir("/work", [makeEntry("/work/a.txt")])));
-      });
-    }) as typeof fetch;
-
-    try {
-      const pinned = new Set(["/pinned"]);
-      const cache = createDirCache({
-        isPinned: (srv, path) => srv === "local" && pinned.has(path),
-      });
-
-      const ac1 = new AbortController();
-      const ac2 = new AbortController();
-      const p1 = cache.fetchDir("local", "/work", { signal: ac1.signal });
-      const p2 = cache.fetchDir("local", "/work", { signal: ac2.signal });
-      expect(lsCalls).toBe(1);
-
-      // Aborting one waiter must not abort the shared request while another waiter remains
-      ac1.abort();
-      await expect(p1).rejects.toMatchObject({ name: "AbortError" });
-      releaseLs!();
-      const listing = await p2;
-      expect(listing.path).toBe("/work");
-
-      // LRU eviction preserves pinned directories beyond MAX_CACHED_DIRS (200)
-      cache.seedDir("local", makeDir("/pinned"));
-      for (let i = 0; i < 210; i += 1) {
-        cache.seedDir("local", makeDir(`/tmp/d-${i}`));
-      }
-      expect(cache.getDir("local", "/pinned")).toBeDefined();
-      expect(cache.getDir("local", "/tmp/d-0")).toBeUndefined();
-    } finally {
-      globalThis.fetch = prevFetch;
-    }
   });
 
   test("session serializes favorite mutations and suppresses stale GET refreshes", async () => {
@@ -192,54 +118,58 @@ describe("store, dirCache, url & navigation transitions", () => {
 
   test("reconcileWatchedDir updates inspector, truncates vanished children, and handles vanished focused fallback", () => {
     const a = makeEntry("/dir/a.txt", { size: 10 });
+    const aUpdated = makeEntry("/dir/a.txt", { size: 99, mtimeMs: 2000 });
     const b = makeEntry("/dir/b.txt", { size: 20 });
+    const dirEntry = makeEntry("/dir", { kind: "dir" });
     const sub = makeEntry("/dir/sub", { kind: "dir" });
+    const subUpdated = makeEntry("/dir/sub", { kind: "dir", mtimeMs: 3000 });
+    const rootCol = makeDir("/", [dirEntry]);
     const prevCol = makeDir("/dir", [sub, a, b]);
     const base = {
       ...createInitialNavigationState(false),
-      dirPaths: ["/", "/dir"],
-      focusedPath: a.path,
+      columns: [rootCol, prevCol],
+      focused: a,
       activePath: a.path,
       selection: resetSelection(a.path),
-      inspectPath: sub.path,
+      inspectFolder: sub,
     };
 
-    // Normal refresh preserves focus & inspector
-    const res1 = reconcileWatchedDir(base, "/dir", prevCol, makeDir("/dir", [sub, a, b]));
+    // Normal refresh preserves focus & inspector, refreshes their metadata, and keeps untouched columns identical
+    const res1 = reconcileWatchedDir(base, "/dir", makeDir("/dir", [subUpdated, aUpdated, b]));
     expect(res1?.refreshInspectPath).toBeUndefined();
-    expect(res1?.state.focusedPath).toBe(a.path);
-    expect(res1?.state.inspectPath).toBe(sub.path);
+    expect(res1?.state.columns[0]).toBe(rootCol);
+    expect(res1?.state.focused).toBe(aUpdated);
+    expect(res1?.state.inspectFolder).toBe(subUpdated);
 
     // Self-inspected directory triggers stat refresh
     const selfInspectRes = reconcileWatchedDir(
-      { ...base, inspectPath: "/dir" },
+      { ...base, inspectFolder: dirEntry },
       "/dir",
-      prevCol,
       makeDir("/dir", [sub, a, b]),
     );
     expect(selfInspectRes?.refreshInspectPath).toBe("/dir");
 
     // Vanished focused entry falls back to sibling at same index
-    const res2 = reconcileWatchedDir(base, "/dir", prevCol, makeDir("/dir", [sub, b]));
-    expect(res2?.focusFallback?.entry?.path).toBe(b.path);
-    expect(res2?.state.focusedPath).toBe(b.path);
+    const res2 = reconcileWatchedDir(base, "/dir", makeDir("/dir", [sub, b]));
+    expect(res2?.focusFallbackColIdx).toBe(1);
+    expect(res2?.state.focused?.path).toBe(b.path);
     expect(res2?.state.selection.selectedPaths).toEqual([b.path]);
-    expect(res2?.state.inspectPath).toBeNull();
+    expect(res2?.state.inspectFolder).toBeNull();
 
-    // Vanished open child column truncates dirPaths and falls back inside parent
+    // Vanished open child column truncates columns and falls back inside parent
     const nested = {
       ...createInitialNavigationState(false),
-      dirPaths: ["/", "/dir", "/dir/sub"],
-      focusedPath: "/dir/sub/x.txt",
+      columns: [rootCol, prevCol, makeDir("/dir/sub", [makeEntry("/dir/sub/x.txt")])],
+      focused: makeEntry("/dir/sub/x.txt"),
       activePath: "/dir/sub/x.txt",
       selection: resetSelection("/dir/sub/x.txt"),
-      inspectPath: "/dir/sub",
+      inspectFolder: sub,
     };
-    const res3 = reconcileWatchedDir(nested, "/dir", prevCol, makeDir("/dir", [a, b]));
-    expect(res3?.state.dirPaths).toEqual(["/", "/dir"]);
-    expect(res3?.focusFallback?.entry?.path).toBe(a.path);
-    expect(res3?.state.focusedPath).toBe(a.path);
-    expect(res3?.state.inspectPath).toBeNull();
+    const res3 = reconcileWatchedDir(nested, "/dir", makeDir("/dir", [a, b]));
+    expect(res3?.state.columns.map((c) => c.path)).toEqual(["/", "/dir"]);
+    expect(res3?.focusFallbackColIdx).toBe(1);
+    expect(res3?.state.focused?.path).toBe(a.path);
+    expect(res3?.state.inspectFolder).toBeNull();
   });
 
   test("readUrlLocation and writeUrlLocation track serverId, path, and history ioPrev state", () => {
@@ -468,6 +398,7 @@ describe("unified workspace controller", () => {
       defaultPath: "/srv/app",
     };
     const requestedUrls: string[] = [];
+    let docsVersion = 1;
 
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -491,6 +422,13 @@ describe("unified workspace controller", () => {
       }
       if (url.startsWith("/api/ls?")) {
         const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        if (path === "/home/docs") {
+          const entries =
+            docsVersion === 1
+              ? [makeEntry("/home/docs/readme.md")]
+              : [makeEntry("/home/docs/readme.md"), makeEntry("/home/docs/new.md")];
+          return Response.json(makeDir(path, entries));
+        }
         return Response.json(makeDir(path, [makeEntry(`${path}/readme.md`)]));
       }
       if (url === "/api/favorites" || url === "/api/s/nas/favorites") {
@@ -526,7 +464,7 @@ describe("unified workspace controller", () => {
       ctrl.actions.setShowHidden(false);
       ctrl.actions.setSortBy("size");
       expect(requestedUrls.length).toBe(reqCountBeforePrefs);
-      const homeCol = ctrl.dirCache.getDir("local", "/home")!;
+      const homeCol = ctrl.nav.store.get().columns.find((c) => c.path === "/home")!;
       expect(
         getColumnVisibleEntries(homeCol, {}, ctrl.nav.store.get().prefs).map((e) => e.name),
       ).toEqual(["docs", "a.txt"]);
@@ -534,26 +472,35 @@ describe("unified workspace controller", () => {
       // Opening a dotfolder then hiding dotfiles collapses synchronously with 0 HTTP requests
       ctrl.actions.setShowHidden(true);
       await ctrl.actions.openEntry(makeEntry("/home/.git", { kind: "dir" }), 1, "single");
-      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home", "/home/.git"]);
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home", "/home/.git"]);
       const reqsBeforeHideDotdir = requestedUrls.length;
       ctrl.actions.setShowHidden(false);
       expect(requestedUrls.length).toBe(reqsBeforeHideDotdir);
-      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home"]);
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
       expect(ctrl.nav.store.get().activePath).toBe("/home");
-      expect(ctrl.nav.store.get().focusedPath).toBeNull();
+      expect(ctrl.nav.store.get().focused).toBeNull();
 
-      // Opening a folder once caches it; revisiting serves instantly with 0 extra /api/ls requests
+      // Revisiting a closed folder paints optimistically at 0ms AND revalidates via /api/ls so external changes appear
       const docsEntry = makeEntry("/home/docs", { kind: "dir" });
       await ctrl.actions.openEntry(docsEntry, 1, "single");
-      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home", "/home/docs"]);
-      const lsCallsAfterFirstOpen = requestedUrls.filter((u) => u.startsWith("/api/ls?")).length;
-      expect(lsCallsAfterFirstOpen).toBe(2);
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home", "/home/docs"]);
+      expect(ctrl.nav.store.get().columns[2]!.entries.map((e) => e.name)).toEqual(["readme.md"]);
 
       await ctrl.actions.openEntry(makeEntry("/home/a.txt"), 1, "single");
-      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home"]);
-      await ctrl.actions.openEntry(docsEntry, 1, "single");
-      expect(ctrl.nav.store.get().dirPaths).toEqual(["/", "/home", "/home/docs"]);
-      expect(requestedUrls.filter((u) => u.startsWith("/api/ls?")).length).toBe(2);
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
+
+      docsVersion = 2;
+      const lsBeforeRevisit = requestedUrls.filter((u) => u.startsWith("/api/ls?")).length;
+      const revisitPromise = ctrl.actions.openEntry(docsEntry, 1, "single");
+      // Optimistic preview mounts synchronously before /api/ls resolves
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home", "/home/docs"]);
+      await revisitPromise;
+      await expect
+        .poll(() => ctrl.nav.store.get().columns[2]?.entries.map((e) => e.name), { timeout: 1000 })
+        .toEqual(["readme.md", "new.md"]);
+      expect(requestedUrls.filter((u) => u.startsWith("/api/ls?")).length).toBe(
+        lsBeforeRevisit + 1,
+      );
 
       // Switching to NAS pushes the resolved URL once and preserves client prefs
       await ctrl.actions.switchServer("nas");
@@ -572,10 +519,21 @@ describe("unified workspace controller", () => {
         JSON.stringify({ type: "watch", dirs: ["/", "/srv", "/srv/app"] }),
       );
 
-      // Metadata-only column updates do not emit redundant watch frames
+      // Metadata-only column updates patch columns/focused/inspectFolder without emitting redundant watch frames
       const watchCountBefore = nasSocket.sent.length;
-      ctrl.actions.updateEntry(makeEntry("/srv/app", { kind: "dir", mtimeMs: 9999 }));
+      const rootColBefore = ctrl.nav.store.get().columns[0];
+      const inspectedApp = makeEntry("/srv/app", { kind: "dir", mtimeMs: 1234 });
+      ctrl.actions.setInspectFolder(inspectedApp);
+      expect(ctrl.nav.store.get().focused).toBe(inspectedApp);
+      const patchedApp = makeEntry("/srv/app", { kind: "dir", mtimeMs: 9999 });
+      ctrl.actions.updateEntry(patchedApp);
       expect(nasSocket.sent.length).toBe(watchCountBefore);
+      expect(ctrl.nav.store.get().columns[0]).toBe(rootColBefore);
+      expect(ctrl.nav.store.get().focused).toBe(patchedApp);
+      expect(ctrl.nav.store.get().inspectFolder).toBe(patchedApp);
+      expect(ctrl.nav.store.get().columns[1]!.entries.find((e) => e.path === "/srv/app")).toBe(
+        patchedApp,
+      );
 
       // Remote WS close marks wsConnected false and refreshes server status
       nasStatus = { ...nasStatus, status: "error", error: "tunnel lost" };
@@ -692,10 +650,9 @@ describe("unified workspace controller", () => {
         })
         .toBe("disconnected");
 
-      // Switch to Local, then apply a delayed NAS mutation: must update NAS clipbox, evict removed subtree, and mark parent stale without hijacking Local
+      // Switch to Local, then apply a delayed NAS mutation: must update NAS clipbox without hijacking Local
       await ctrl.actions.switchServer("local");
       await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/");
-      ctrl.dirCache.seedDir("nas", makeDir("/srv/app/old.txt"));
       await ctrl.actions.applyMutation(
         {
           dirs: ["/srv/app"],
@@ -707,8 +664,6 @@ describe("unified workspace controller", () => {
       expect(ctrl.session.store.get().serverId).toBe("local");
       expect(ctrl.nav.store.get().activePath).toBe("/");
       expect(ctrl.clipbox.store.get()[0]?.path).toBe("/srv/app/renamed.txt");
-      expect(ctrl.dirCache.isStale("nas", "/srv/app")).toBe(true);
-      expect(ctrl.dirCache.getDir("nas", "/srv/app/old.txt")).toBeUndefined();
 
       // Aborting an in-flight SSH connect on switch rolls NAS status back from connecting
       holdConnect = true;
@@ -736,6 +691,115 @@ describe("unified workspace controller", () => {
       releaseConnect!();
       await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/srv/sub");
       expect(ctrl.session.store.get().serverId).toBe("nas");
+    } finally {
+      unmount();
+      harness.cleanup();
+    }
+  });
+
+  test("aborts overlapping dir refreshes, reports 502 to refreshServers, and preserves focused outside readable parents", async () => {
+    const harness = setupControllerHarness(
+      "http://127.0.0.1:10101/?path=%2Frestricted%2Fsecret.txt",
+    );
+
+    const secretFile = makeEntry("/restricted/secret.txt", { size: 77 });
+    let serversCalls = 0;
+    let firstLsAborted = false;
+    let lsAttempt = 0;
+    let failStatWith502 = false;
+    let releaseSecondLs: (() => void) | null = null;
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/servers") {
+        serversCalls += 1;
+        return Promise.resolve(
+          Response.json({
+            servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
+          }),
+        );
+      }
+      if (url.startsWith("/api/columns?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        if (path === "/restricted/secret.txt") {
+          // Execute-only parent dir: stat(target) succeeds while readdir(parent) returns Permission denied
+          return Promise.resolve(
+            Response.json({
+              activePath: secretFile.path,
+              selected: secretFile,
+              columns: [
+                makeDir("/", [makeEntry("/restricted", { kind: "dir" })]),
+                makeDir("/restricted", [], "Permission denied"),
+              ],
+            } satisfies ColumnsResponse),
+          );
+        }
+        return Promise.resolve(Response.json(columnsPayload(path)));
+      }
+      if (url.startsWith("/api/ls?")) {
+        lsAttempt += 1;
+        const attempt = lsAttempt;
+        if (attempt === 1) {
+          return new Promise<Response>((resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                firstLsAborted = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              },
+              { once: true },
+            );
+            setTimeout(
+              () => resolve(Response.json(makeDir("/home", [makeEntry("/home/stale.txt")]))),
+              200,
+            );
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          releaseSecondLs = () =>
+            resolve(Response.json(makeDir("/home", [makeEntry("/home/fresh.txt")])));
+        });
+      }
+      if (url === "/api/favorites") {
+        return Promise.resolve(Response.json({ favorites: [] }));
+      }
+      if (url.startsWith("/api/stat?")) {
+        if (failStatWith502) {
+          return Promise.resolve(Response.json({ error: "Lost connection" }, { status: 502 }));
+        }
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        return Promise.resolve(Response.json(makeEntry(path, { kind: "dir" })));
+      }
+      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
+    }) as typeof fetch;
+
+    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
+    const unmount = ctrl.mount();
+    try {
+      // Focused entry is preserved even when its parent column failed with Permission denied
+      await expect
+        .poll(() => ctrl.nav.store.get().focused?.path, { timeout: 1000 })
+        .toBe("/restricted/secret.txt");
+      expect(ctrl.nav.store.get().focused).toEqual(secretFile);
+
+      // Root focus is also preserved directly in NavigationState
+      await ctrl.actions.navigateTo("/");
+      expect(ctrl.nav.store.get().focused?.path).toBe("/");
+
+      // Overlapping refreshWatchedDir calls abort the older in-flight /api/ls so latest wins
+      await ctrl.actions.navigateTo("/home");
+      const r1 = ctrl.nav.refreshWatchedDir("/home");
+      const r2 = ctrl.nav.refreshWatchedDir("/home");
+      expect(firstLsAborted).toBe(true);
+      releaseSecondLs!();
+      await Promise.all([r1, r2]);
+      expect(ctrl.nav.store.get().columns[1]!.entries.map((e) => e.name)).toEqual(["fresh.txt"]);
+
+      // HTTP 502 from navigation requests triggers refreshServers
+      const serversBefore502 = serversCalls;
+      failStatWith502 = true;
+      await ctrl.actions.openFolderInfo("/home");
+      await expect.poll(() => serversCalls, { timeout: 1000 }).toBe(serversBefore502 + 1);
     } finally {
       unmount();
       harness.cleanup();

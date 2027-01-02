@@ -6,11 +6,9 @@ import {
   archiveDownloadUrl,
   isPathWithinRoot,
   parentDir,
-  type DirListing,
   type FsEntry,
   type PreparedArchiveResponse,
 } from "../../shared/types";
-import { createDirCache } from "../cache/dirCache";
 import { createClipboxController, entryNameFromPath } from "../clipbox";
 import { getColumnFilter, getColumnVisibleEntries, resolveActiveColIdx } from "./columnFilters";
 import { postJson, triggerDownload, uploadWithProgress, type useActivities } from "./useActivities";
@@ -30,28 +28,17 @@ export function createWorkspaceController({
   let nav!: ReturnType<typeof createNavigationController>;
   let clipbox!: ReturnType<typeof createClipboxController>;
 
-  const dirCache = createDirCache({
-    on502: () => void session.actions.refreshServers(),
-    isPinned: (serverId, dirPath) =>
-      session.getServerId() === serverId && nav.store.get().dirPaths.includes(dirPath),
-  });
-
   session = createServerSession({
-    getWatchedDirs: () => nav.store.get().dirPaths,
+    getWatchedDirs: () => nav.store.get().columns.map((c) => c.path),
     getActivePath: () => nav.store.get().activePath,
-    onReset: () => {
-      dirCache.abortAll();
-      nav.resetForServerSwitch();
-    },
+    onReset: () => nav.resetForServerSwitch(),
     onReady: (targetPath, opts) => nav.loadChain(targetPath, opts),
     onWsEvent: (ev) => {
       if (ev.type === "changed") {
         void nav.refreshWatchedDir(ev.dir);
         return;
       }
-      dirCache.markStale(ev.serverId);
-      const active = nav.store.get().activePath;
-      if (active) void nav.loadChain(active, { replaceUrl: true });
+      nav.actions.refreshAll();
       void clipbox.actions.refreshClipbox([ev.serverId]);
     },
     onServersConnected: () => void clipbox.actions.refreshClipbox(),
@@ -64,10 +51,10 @@ export function createWorkspaceController({
   });
 
   nav = createNavigationController({
-    dirCache,
     initialLoading: session.initialServerId === LOCAL_SERVER_ID,
     getServerId: session.getServerId,
     getSessionSignal: session.getSessionSignal,
+    on502: () => void session.actions.refreshServers(),
     rememberPath: session.rememberPath,
     onDirSynced: (serverId, dir, entries) => clipbox.actions.syncServerDir(serverId, dir, entries),
     onReconcileClipbox: (serverId, mutation) =>
@@ -164,7 +151,7 @@ export function createWorkspaceController({
               ? `Duplicated as ${val.entries[0]?.name ?? entries[0]!.name}`
               : `Duplicated ${entries.length} items`,
           selectPath:
-            entries.length === 1 && nav.store.get().focusedPath === entries[0]!.path
+            entries.length === 1 && nav.store.get().focused?.path === entries[0]!.path
               ? val.entries[0]?.path
               : undefined,
         }),
@@ -181,7 +168,10 @@ export function createWorkspaceController({
           removedPaths: targetPaths,
         }),
         extraFailureDirs: (targetPaths) =>
-          nav.store.get().dirPaths.filter((p) => targetPaths.some((t) => isPathWithinRoot(p, t))),
+          nav.store
+            .get()
+            .columns.map((c) => c.path)
+            .filter((p) => targetPaths.some((t) => isPathWithinRoot(p, t))),
       }),
 
     compressEntries: (entries: FsEntry[]) =>
@@ -237,14 +227,12 @@ export function createWorkspaceController({
 
   const mount = () => {
     const clipboxCleanup = clipbox.mount();
-    let lastDirPaths = nav.store.get().dirPaths;
+    let lastCols = nav.store.get().columns;
     const unsubWatch = nav.store.subscribe(() => {
-      const next = nav.store.get().dirPaths;
-      if (next === lastDirPaths) return;
-      const same =
-        next.length === lastDirPaths.length && next.every((p, i) => p === lastDirPaths[i]);
-      lastDirPaths = next;
-      if (!same) session.syncWatchedDirs(next);
+      const nextCols = nav.store.get().columns;
+      if (nextCols === lastCols) return;
+      lastCols = nextCols;
+      session.syncWatchedDirs(nextCols.map((c) => c.path));
     });
     const sessionCleanup = session.mount();
 
@@ -252,13 +240,11 @@ export function createWorkspaceController({
       sessionCleanup();
       unsubWatch();
       clipboxCleanup();
-      nav.abortNavigation();
-      dirCache.abortAll();
+      nav.abortAll();
     };
   };
 
   return {
-    dirCache,
     session,
     nav,
     clipbox,
@@ -296,26 +282,8 @@ export function useWorkspace({
     favoritesLoading,
     favoritesError,
   } = sessionState;
-  const { prefs, dirPaths, focusedPath, selection, inspectPath, filters, loading, cacheRev } =
-    navState;
+  const { prefs, columns, focused, selection, inspectFolder, filters, loading } = navState;
   const selectedPaths = selection.selectedPaths;
-
-  const columns = useMemo(() => {
-    void cacheRev;
-    return dirPaths
-      .map((p) => ctrl.dirCache.getDir(serverId, p))
-      .filter((c): c is DirListing => Boolean(c));
-  }, [cacheRev, ctrl.dirCache, dirPaths, serverId]);
-
-  const focused = useMemo(() => {
-    void cacheRev;
-    return focusedPath ? ctrl.dirCache.lookupEntry(serverId, focusedPath) : null;
-  }, [cacheRev, ctrl.dirCache, focusedPath, serverId]);
-
-  const inspectFolder = useMemo(() => {
-    void cacheRev;
-    return inspectPath ? ctrl.dirCache.lookupEntry(serverId, inspectPath) : null;
-  }, [cacheRev, ctrl.dirCache, inspectPath, serverId]);
 
   const visibleEntriesByCol = useMemo(
     () => columns.map((col) => getColumnVisibleEntries(col, filters, prefs)),

@@ -1,19 +1,21 @@
 import type { SetStateAction } from "react";
 import { toast } from "vui";
 import {
+  apiUrl,
   isDirEntry,
   isPathWithinRoot,
   parentDir,
+  type ColumnsResponse,
   type DirListing,
   type FsEntry,
   type SortBy,
   type SortDir,
 } from "../../shared/types";
-import type { DirCache } from "../cache/dirCache";
 import {
   createAbortSlot,
   createStore,
   writeUrlLocation,
+  type AbortSlot,
   type ListQuery,
   type MutationResult,
   type SelectMode,
@@ -39,18 +41,53 @@ import {
   toggleSelectionPath,
   type SelectionState,
 } from "./selection";
-import { ApiError, isAbortError } from "./useActivities";
+import { ApiError, fetchJson, isAbortError } from "./useActivities";
+
+const MAX_PREVIEW_DIRS = 64;
+
+function listUrl(endpoint: "/api/columns" | "/api/ls", serverId: string, path?: string | null) {
+  const params = new URLSearchParams({ hidden: "1", sort: "name", dir: "asc" });
+  if (path) params.set("path", path);
+  return apiUrl(`${endpoint}?${params}`, serverId);
+}
+
+function patchEntryInListing(col: DirListing, updated: FsEntry): DirListing {
+  let hit = false;
+  const entries = col.entries.map((e) => {
+    if (e.path !== updated.path || e === updated) return e;
+    hit = true;
+    return updated;
+  });
+  return hit ? { ...col, entries } : col;
+}
+
+function patchEntryInColumns(columns: DirListing[], updated: FsEntry): DirListing[] {
+  if (updated.path === "/") return columns;
+  const parent = parentDir(updated.path);
+  const idx = columns.findIndex((c) => c.path === parent);
+  if (idx === -1) return columns;
+  const nextCol = patchEntryInListing(columns[idx]!, updated);
+  if (nextCol === columns[idx]) return columns;
+  const next = [...columns];
+  next[idx] = nextCol;
+  return next;
+}
+
+function findEntryInColumns(columns: readonly DirListing[], path: string): FsEntry | null {
+  if (path === "/") return null;
+  const parent = parentDir(path);
+  return columns.find((c) => c.path === parent)?.entries.find((e) => e.path === path) ?? null;
+}
 
 export interface NavigationState {
   prefs: ListQuery;
-  dirPaths: string[];
-  focusedPath: string | null;
+  columns: DirListing[];
+  focused: FsEntry | null;
   activePath: string;
   selection: SelectionState;
-  inspectPath: string | null;
+  inspectFolder: FsEntry | null;
   filters: ColumnFilters;
   loading: boolean;
-  cacheRev: number;
 }
 
 export const DEFAULT_PREFS: ListQuery = { showHidden: true, sortBy: "name", sortDir: "asc" };
@@ -61,14 +98,13 @@ export function createInitialNavigationState(
 ): NavigationState {
   return {
     prefs,
-    dirPaths: [],
-    focusedPath: null,
+    columns: [],
+    focused: null,
     activePath: "",
     selection: resetSelection(null),
-    inspectPath: null,
+    inspectFolder: null,
     filters: {},
     loading,
-    cacheRev: 0,
   };
 }
 
@@ -76,32 +112,24 @@ export interface ReconcileDirOutcome {
   state: NavigationState;
   vanishedChildPath?: string;
   refreshInspectPath?: string;
-  focusFallback?: {
-    colIdx: number;
-    colPath: string;
-    entry: FsEntry | null;
-    selection: SelectionState;
-    filters: ColumnFilters;
-    dirPaths: string[];
-  };
+  focusFallbackColIdx?: number;
 }
 
 /**
- * Reconciles navigation state after a cached directory listing refreshes.
+ * Reconciles navigation state after a watched directory listing refreshes.
  * Handles vanished child columns, vanished focused entries, selection pruning,
  * and open folder-info synchronization in one pass.
  */
 export function reconcileWatchedDir(
   state: NavigationState,
   changedDir: string,
-  prevCol: DirListing | undefined,
   updated: DirListing,
 ): ReconcileDirOutcome | null {
-  const idx = state.dirPaths.indexOf(changedDir);
+  const idx = state.columns.findIndex((c) => c.path === changedDir);
   if (idx === -1) return null;
 
-  const bumped = { ...state, cacheRev: state.cacheRev + 1 };
-  const childPath = state.dirPaths[idx + 1];
+  const prevCol = state.columns[idx]!;
+  const childPath = state.columns[idx + 1]?.path;
   const childEntry = childPath
     ? updated.entries.find((e) => e.path === childPath && isDirEntry(e))
     : undefined;
@@ -110,27 +138,29 @@ export function reconcileWatchedDir(
   );
   const vanishedChildPath = childVanished ? childPath : undefined;
 
-  const nextDirPaths = childVanished ? state.dirPaths.slice(0, idx + 1) : state.dirPaths;
-  const nextFilters = pruneFiltersToColumns(state.filters, nextDirPaths);
+  const nextColumns = childVanished
+    ? [...state.columns.slice(0, idx), updated]
+    : state.columns.map((c, i) => (i === idx ? updated : c));
+  const nextFilters = pruneFiltersToColumns(state.filters, nextColumns);
   const visibleEntries = getColumnVisibleEntries(updated, nextFilters, state.prefs);
   const validInDir = new Set(visibleEntries.map((e) => e.path));
+  const focusedPath = state.focused?.path ?? null;
 
   const focusInVanishedChild = Boolean(
     vanishedChildPath &&
-    state.focusedPath &&
-    (state.focusedPath === vanishedChildPath ||
-      isPathWithinRoot(state.focusedPath, vanishedChildPath)),
+    focusedPath &&
+    (focusedPath === vanishedChildPath || isPathWithinRoot(focusedPath, vanishedChildPath)),
   );
   const focusMissingInDir = Boolean(
-    state.focusedPath &&
-    state.focusedPath !== changedDir &&
-    parentDir(state.focusedPath) === changedDir &&
-    !validInDir.has(state.focusedPath),
+    focusedPath &&
+    focusedPath !== changedDir &&
+    parentDir(focusedPath) === changedDir &&
+    !validInDir.has(focusedPath),
   );
 
-  if (focusInVanishedChild || focusMissingInDir || (childVanished && !state.focusedPath)) {
-    const oldVisible = prevCol ? getColumnVisibleEntries(prevCol, state.filters, state.prefs) : [];
-    const lookupPath = focusInVanishedChild ? vanishedChildPath! : state.focusedPath;
+  if (focusInVanishedChild || focusMissingInDir || (childVanished && !focusedPath)) {
+    const oldVisible = getColumnVisibleEntries(prevCol, state.filters, state.prefs);
+    const lookupPath = focusInVanishedChild ? vanishedChildPath! : focusedPath;
     const oldIdx = lookupPath ? oldVisible.findIndex((e) => e.path === lookupPath) : 0;
     const fallback =
       visibleEntries[Math.min(Math.max(oldIdx, 0), visibleEntries.length - 1)] ?? null;
@@ -146,36 +176,36 @@ export function reconcileWatchedDir(
 
     return {
       state: {
-        ...bumped,
-        dirPaths: nextDirPaths,
+        ...state,
+        columns: nextColumns,
         filters: nextFilters,
-        focusedPath: fallback?.path ?? null,
+        focused: fallback,
         activePath: fallback ? fallback.path : changedDir,
         selection,
-        inspectPath: null,
+        inspectFolder: null,
         loading: false,
       },
       vanishedChildPath,
-      focusFallback: {
-        colIdx: idx,
-        colPath: changedDir,
-        entry: fallback,
-        selection,
-        filters: nextFilters,
-        dirPaths: nextDirPaths,
-      },
+      focusFallbackColIdx: idx,
     };
   }
 
-  let inspectPath = state.inspectPath;
+  const nextFocused =
+    state.focused &&
+    state.focused.path !== changedDir &&
+    parentDir(state.focused.path) === changedDir
+      ? (updated.entries.find((e) => e.path === state.focused!.path) ?? state.focused)
+      : state.focused;
+
+  let inspectFolder = state.inspectFolder;
   let refreshInspectPath: string | undefined;
-  if (inspectPath) {
-    if (vanishedChildPath && isPathWithinRoot(inspectPath, vanishedChildPath)) {
-      inspectPath = null;
-    } else if (inspectPath !== changedDir && parentDir(inspectPath) === changedDir) {
-      if (!updated.entries.some((e) => e.path === inspectPath)) inspectPath = null;
-    } else if (inspectPath === changedDir) {
-      if (updated.error) inspectPath = null;
+  if (inspectFolder) {
+    if (vanishedChildPath && isPathWithinRoot(inspectFolder.path, vanishedChildPath)) {
+      inspectFolder = null;
+    } else if (inspectFolder.path !== changedDir && parentDir(inspectFolder.path) === changedDir) {
+      inspectFolder = updated.entries.find((e) => e.path === inspectFolder!.path) ?? null;
+    } else if (inspectFolder.path === changedDir) {
+      if (updated.error) inspectFolder = null;
       else refreshInspectPath = changedDir;
     }
   }
@@ -183,10 +213,11 @@ export function reconcileWatchedDir(
   const prunedSel = pruneSelectionForDir(state.selection, changedDir, validInDir, null, false);
   return {
     state: {
-      ...bumped,
-      dirPaths: nextDirPaths,
+      ...state,
+      columns: nextColumns,
       filters: nextFilters,
-      inspectPath,
+      focused: nextFocused,
+      inspectFolder,
       selection: prunedSel ?? state.selection,
     },
     vanishedChildPath,
@@ -195,10 +226,10 @@ export function reconcileWatchedDir(
 }
 
 export function createNavigationController(deps: {
-  dirCache: DirCache;
   initialLoading: boolean;
   getServerId: () => string;
   getSessionSignal: () => AbortSignal;
+  on502: () => void;
   rememberPath: (serverId: string, path: string) => void;
   onDirSynced: (serverId: string, dir: string, entries: readonly FsEntry[]) => void;
   onReconcileClipbox: (
@@ -209,25 +240,89 @@ export function createNavigationController(deps: {
   const store = createStore<NavigationState>(createInitialNavigationState(deps.initialLoading));
   const navSlot = createAbortSlot(deps.getSessionSignal);
   const infoSlot = createAbortSlot(deps.getSessionSignal);
+  const refreshSlots = new Map<string, AbortSlot>();
+  const previewCache = new Map<string, DirListing>();
 
-  const getColumns = (serverId = deps.getServerId(), dirPaths = store.get().dirPaths) =>
-    dirPaths
-      .map((p) => deps.dirCache.getDir(serverId, p))
-      .filter((c): c is DirListing => Boolean(c));
+  const requestNavJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
+    try {
+      return await fetchJson<T>(url, init);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 502) deps.on502();
+      throw err;
+    }
+  };
+
+  const fetchDir = (serverId: string, dirPath: string, signal: AbortSignal) =>
+    requestNavJson<DirListing>(listUrl("/api/ls", serverId, dirPath), { signal });
+
+  const fetchStat = (serverId: string, path: string, signal: AbortSignal) =>
+    requestNavJson<FsEntry>(apiUrl(`/api/stat?${new URLSearchParams({ path })}`, serverId), {
+      signal,
+    });
+
+  const rememberListing = (listing: DirListing) => {
+    if (listing.error) {
+      previewCache.delete(listing.path);
+      return;
+    }
+    previewCache.delete(listing.path);
+    previewCache.set(listing.path, listing);
+    if (previewCache.size > MAX_PREVIEW_DIRS) {
+      previewCache.delete(previewCache.keys().next().value!);
+    }
+  };
+
+  const patchPreviewEntry = (entry: FsEntry) => {
+    if (entry.path === "/") return;
+    const parent = parentDir(entry.path);
+    const cached = previewCache.get(parent);
+    if (!cached) return;
+    const nextCached = patchEntryInListing(cached, entry);
+    if (nextCached !== cached) previewCache.set(parent, nextCached);
+  };
+
+  const evictPreviewSubtree = (roots: readonly string[]) => {
+    if (roots.length === 0 || previewCache.size === 0) return;
+    for (const key of previewCache.keys()) {
+      if (roots.some((root) => isPathWithinRoot(key, root))) previewCache.delete(key);
+    }
+  };
+
+  const abortAllRefreshes = () => {
+    for (const slot of refreshSlots.values()) slot.abort();
+    refreshSlots.clear();
+  };
+
+  const pruneRefreshesToColumns = (columns: readonly DirListing[]) => {
+    if (refreshSlots.size === 0) return;
+    const open = new Set(columns.map((c) => c.path));
+    for (const [dir, slot] of refreshSlots) {
+      if (!open.has(dir)) {
+        slot.abort();
+        refreshSlots.delete(dir);
+      }
+    }
+  };
 
   const visibleEntries = (col: DirListing, state = store.get(), filters = state.filters) =>
     getColumnVisibleEntries(col, filters, state.prefs);
 
   const activeColIdx = (state = store.get()) =>
-    resolveActiveColIdx(getColumns(deps.getServerId(), state.dirPaths), state.focusedPath);
+    resolveActiveColIdx(state.columns, state.focused?.path ?? null);
 
   const abortNavigation = () => {
     navSlot.abort();
     infoSlot.abort();
   };
 
-  const resetForServerSwitch = () => {
+  const abortAll = () => {
     abortNavigation();
+    abortAllRefreshes();
+  };
+
+  const resetForServerSwitch = () => {
+    abortAll();
+    previewCache.clear();
     store.set((s) => createInitialNavigationState(false, s.prefs));
   };
 
@@ -238,18 +333,19 @@ export function createNavigationController(deps: {
     targetServerId = deps.getServerId(),
   ) => {
     try {
-      await deps.dirCache.fetchDir(targetServerId, dirPath, { signal: req.signal });
+      const listing = await fetchDir(targetServerId, dirPath, req.signal);
       if (req.signal.aborted || deps.getServerId() !== targetServerId) return;
+      rememberListing(listing);
       store.set((s) => {
-        const dirPaths = [...s.dirPaths.slice(0, columnIndex + 1), dirPath];
+        const columns = [...s.columns.slice(0, columnIndex + 1), listing];
         return {
           ...s,
-          dirPaths,
-          filters: pruneFiltersToColumns(s.filters, dirPaths),
+          columns,
+          filters: pruneFiltersToColumns(s.filters, columns),
           loading: false,
-          cacheRev: s.cacheRev + 1,
         };
       });
+      pruneRefreshesToColumns(store.get().columns);
     } catch (err) {
       if (!req.signal.aborted && !isAbortError(err)) {
         toast.error(err instanceof Error ? err.message : "Failed to open folder");
@@ -270,13 +366,12 @@ export function createNavigationController(deps: {
       colPath?: string;
       selection?: SelectionState;
       filters?: ColumnFilters;
-      baseDirPaths?: string[];
-      bumpCacheRev?: boolean;
+      baseColumns?: DirListing[];
     },
   ): Promise<void> => {
     const cur = store.get();
     const serverId = deps.getServerId();
-    const baseDirPaths = opts?.baseDirPaths ?? cur.dirPaths;
+    const baseColumns = opts?.baseColumns ?? cur.columns;
     const baseFilters = opts?.filters ?? cur.filters;
     abortNavigation();
 
@@ -284,45 +379,45 @@ export function createNavigationController(deps: {
     if (urlPath) deps.rememberPath(serverId, urlPath);
     if (!entry) {
       if (opts?.colPath) writeUrlLocation(opts.colPath, serverId, opts.replaceUrl);
-    } else if (cur.focusedPath !== entry.path) {
+    } else if (cur.focused?.path !== entry.path) {
       writeUrlLocation(entry.path, serverId, opts?.replaceUrl);
     }
 
-    const commit = (dirPaths: string[], loading: boolean) =>
+    const commit = (columns: DirListing[], loading: boolean) => {
+      pruneRefreshesToColumns(columns);
       store.set((s) => ({
         ...s,
-        dirPaths,
-        filters: pruneFiltersToColumns(baseFilters, dirPaths),
-        focusedPath: entry?.path ?? null,
+        columns,
+        filters: pruneFiltersToColumns(baseFilters, columns),
+        focused: entry,
         activePath: urlPath ?? s.activePath,
         selection: opts?.selection ?? s.selection,
-        inspectPath: null,
+        inspectFolder: null,
         loading,
-        cacheRev: opts?.bumpCacheRev ? s.cacheRev + 1 : s.cacheRev,
       }));
+    };
 
     if (!entry || !isDirEntry(entry)) {
-      commit(baseDirPaths.slice(0, columnIndex + 1), false);
+      commit(baseColumns.slice(0, columnIndex + 1), false);
       return Promise.resolve();
     }
 
-    if (baseDirPaths[columnIndex + 1] === entry.path) {
+    if (baseColumns[columnIndex + 1]?.path === entry.path) {
       commit(
-        baseDirPaths.length > columnIndex + 2
-          ? baseDirPaths.slice(0, columnIndex + 2)
-          : baseDirPaths,
+        baseColumns.length > columnIndex + 2 ? baseColumns.slice(0, columnIndex + 2) : baseColumns,
         false,
       );
       return Promise.resolve();
     }
 
-    if (deps.dirCache.getDir(serverId, entry.path)) {
-      commit([...baseDirPaths.slice(0, columnIndex + 1), entry.path], false);
-      if (deps.dirCache.isStale(serverId, entry.path)) void refreshWatchedDir(entry.path);
+    const preview = previewCache.get(entry.path);
+    if (preview) {
+      commit([...baseColumns.slice(0, columnIndex + 1), preview], false);
+      void refreshWatchedDir(entry.path);
       return Promise.resolve();
     }
 
-    commit(baseDirPaths, true);
+    commit(baseColumns, true);
     return openDirColumn(entry.path, columnIndex, navSlot.start(), serverId);
   };
 
@@ -331,17 +426,21 @@ export function createNavigationController(deps: {
     options?: { replaceUrl?: boolean; clearFilter?: boolean; revealSelected?: boolean },
   ): Promise<boolean> => {
     const serverId = deps.getServerId();
-    abortNavigation();
+    abortAll();
     const req = navSlot.start();
     store.set((s) => (s.loading ? s : { ...s, loading: true }));
 
     try {
-      const res = await deps.dirCache.hydrateChain(serverId, targetPath, req.signal);
+      const res = await requestNavJson<ColumnsResponse>(
+        listUrl("/api/columns", serverId, targetPath),
+        { signal: req.signal },
+      );
       if (req.signal.aborted || deps.getServerId() !== serverId) return false;
 
+      for (const col of res.columns) rememberListing(col);
+
       const cur = store.get();
-      const dirPaths = res.columns.map((c) => c.path);
-      let filters = options?.clearFilter ? {} : pruneFiltersToColumns(cur.filters, dirPaths);
+      let filters = options?.clearFilter ? {} : pruneFiltersToColumns(cur.filters, res.columns);
 
       // Clear any filter that would hide an open ancestor branch or explicitly revealed target.
       const clearBlockingFilter = (col: DirListing | undefined, mustShowPath: string) => {
@@ -366,26 +465,30 @@ export function createNavigationController(deps: {
       const keepNullFocus =
         !options?.clearFilter &&
         !options?.revealSelected &&
-        cur.focusedPath === null &&
+        cur.focused === null &&
         cur.activePath === res.activePath &&
-        dirPaths.at(-1) === res.activePath;
-      const focusedPath = keepNullFocus ? null : (res.selected?.path ?? null);
-      const keepInspect =
+        res.columns.at(-1)?.path === res.activePath;
+      const focused = keepNullFocus ? null : res.selected;
+      const keepInspect = Boolean(
         !options?.clearFilter &&
-        cur.inspectPath &&
-        (cur.prefs.showHidden || !isHiddenPath(cur.inspectPath)) &&
-        dirPaths.includes(cur.inspectPath);
+        cur.inspectFolder &&
+        (cur.prefs.showHidden || !isHiddenPath(cur.inspectFolder.path)) &&
+        res.columns.some((c) => c.path === cur.inspectFolder!.path),
+      );
+      const inspectFolder = keepInspect
+        ? (findEntryInColumns(res.columns, cur.inspectFolder!.path) ??
+          (res.selected?.path === cur.inspectFolder!.path ? res.selected : cur.inspectFolder))
+        : null;
 
       store.set((s) => ({
         ...s,
-        dirPaths,
-        focusedPath,
+        columns: res.columns,
+        focused,
         activePath: res.activePath,
-        selection: resetSelection(focusedPath),
-        inspectPath: keepInspect ? cur.inspectPath : null,
+        selection: resetSelection(focused?.path ?? null),
+        inspectFolder,
         filters,
         loading: false,
-        cacheRev: s.cacheRev + 1,
       }));
       deps.rememberPath(serverId, res.activePath);
       writeUrlLocation(res.activePath, serverId, options?.replaceUrl);
@@ -418,30 +521,29 @@ export function createNavigationController(deps: {
       return;
     }
 
-    const serverId = deps.getServerId();
-    const cols = getColumns(serverId, cur.dirPaths);
-    const focused = cur.focusedPath ? deps.dirCache.lookupEntry(serverId, cur.focusedPath) : null;
     const affectedDir = resolveHiddenToggle({
-      columns: cols,
-      focused,
+      columns: cur.columns,
+      focused: cur.focused,
       selectedPaths: cur.selection.selectedPaths,
     });
 
     if (affectedDir) {
-      const idx = cur.dirPaths.indexOf(affectedDir);
-      const dirPaths = idx >= 0 ? cur.dirPaths.slice(0, idx + 1) : cur.dirPaths;
+      const idx = cur.columns.findIndex((c) => c.path === affectedDir);
+      const columns = idx >= 0 ? cur.columns.slice(0, idx + 1) : cur.columns;
       abortNavigation();
+      pruneRefreshesToColumns(columns);
       store.set((s) => ({
         ...s,
         prefs: next,
-        dirPaths,
-        filters: pruneFiltersToColumns(s.filters, dirPaths),
-        focusedPath: null,
+        columns,
+        filters: pruneFiltersToColumns(s.filters, columns),
+        focused: null,
         activePath: affectedDir,
         selection: resetSelection(null),
-        inspectPath: null,
+        inspectFolder: null,
         loading: false,
       }));
+      const serverId = deps.getServerId();
       deps.rememberPath(serverId, affectedDir);
       writeUrlLocation(affectedDir, serverId, true);
       return;
@@ -450,11 +552,12 @@ export function createNavigationController(deps: {
     store.set((s) => ({
       ...s,
       prefs: next,
-      inspectPath: cur.inspectPath && isHiddenPath(cur.inspectPath) ? null : cur.inspectPath,
+      inspectFolder:
+        cur.inspectFolder && isHiddenPath(cur.inspectFolder.path) ? null : cur.inspectFolder,
       selection: reconcileSelectionToColumns(
         cur.selection,
-        cols,
-        cols.map((c) => getColumnVisibleEntries(c, cur.filters, next)),
+        cur.columns,
+        cur.columns.map((c) => getColumnVisibleEntries(c, cur.filters, next)),
       ),
     }));
   };
@@ -469,15 +572,14 @@ export function createNavigationController(deps: {
 
   const getActiveFilter = () => {
     const cur = store.get();
-    const colPath = cur.dirPaths[activeColIdx(cur)];
-    return colPath ? getColumnFilter(cur.filters, colPath) : "";
+    const col = cur.columns[activeColIdx(cur)];
+    return col ? getColumnFilter(cur.filters, col.path) : "";
   };
 
   const setFilter = (updater: SetStateAction<string>) => {
     const cur = store.get();
     const colIdx = activeColIdx(cur);
-    const col =
-      colIdx >= 0 ? deps.dirCache.getDir(deps.getServerId(), cur.dirPaths[colIdx]!) : undefined;
+    const col = colIdx >= 0 ? cur.columns[colIdx] : undefined;
     if (!col) return;
 
     const curFilter = getColumnFilter(cur.filters, col.path);
@@ -486,16 +588,17 @@ export function createNavigationController(deps: {
 
     const filters = setColumnFilter(cur.filters, col.path, nextFilter);
     const visible = visibleEntries(col, cur, filters);
+    const focusedPath = cur.focused?.path ?? null;
     const keepFocused =
-      cur.focusedPath && parentDir(cur.focusedPath) === col.path
-        ? visible.find((e) => e.path === cur.focusedPath)
+      focusedPath && parentDir(focusedPath) === col.path
+        ? visible.find((e) => e.path === focusedPath)
         : undefined;
     const nextFocused = keepFocused ?? visible[0] ?? null;
     const selection = pruneSelectionToFilter(
       cur.selection,
       visible.map((e) => e.path),
       nextFocused?.path ?? null,
-      nextFocused?.path !== cur.focusedPath,
+      nextFocused?.path !== focusedPath,
     );
     void focusEntryInColumn(nextFocused, colIdx, {
       replaceUrl: true,
@@ -507,7 +610,7 @@ export function createNavigationController(deps: {
 
   const setColumnFilterValue = (colPath: string, value: string) => {
     const cur = store.get();
-    const col = deps.dirCache.getDir(deps.getServerId(), colPath);
+    const col = cur.columns.find((c) => c.path === colPath);
     if (!col) return;
     const filters = setColumnFilter(cur.filters, colPath, value);
     if (filters === cur.filters) return;
@@ -528,20 +631,21 @@ export function createNavigationController(deps: {
   const clearFilter = (targetColPath?: string) => {
     const cur = store.get();
     const activeIdx = activeColIdx(cur);
-    const colPath = targetColPath ?? cur.dirPaths[activeIdx];
+    const colPath = targetColPath ?? cur.columns[activeIdx]?.path;
     if (!colPath || !getColumnFilter(cur.filters, colPath)) return;
 
     const filters = setColumnFilter(cur.filters, colPath, "");
-    const colIdx = cur.dirPaths.indexOf(colPath);
-    const col = colIdx >= 0 ? deps.dirCache.getDir(deps.getServerId(), colPath) : undefined;
+    const colIdx = cur.columns.findIndex((c) => c.path === colPath);
+    const col = colIdx >= 0 ? cur.columns[colIdx] : undefined;
     const visible = col ? visibleEntries(col, cur, filters) : [];
+    const focusedPath = cur.focused?.path ?? null;
     const keepFocus =
       colIdx !== activeIdx ||
       Boolean(
         col &&
-        cur.focusedPath &&
-        parentDir(cur.focusedPath) === col.path &&
-        visible.some((e) => e.path === cur.focusedPath),
+        focusedPath &&
+        parentDir(focusedPath) === col.path &&
+        visible.some((e) => e.path === focusedPath),
       );
     if (keepFocus || !col) {
       store.set((s) => ({ ...s, filters }));
@@ -558,9 +662,10 @@ export function createNavigationController(deps: {
 
   const openEntry = async (entry: FsEntry, columnIndex: number, mode: SelectMode = "single") => {
     const cur = store.get();
-    const colPath = cur.dirPaths[columnIndex];
-    const col = colPath ? deps.dirCache.getDir(deps.getServerId(), colPath) : undefined;
+    const col = cur.columns[columnIndex];
+    const colPath = col?.path;
     const paths = col ? visibleEntries(col, cur).map((e) => e.path) : [];
+    const focusedPath = cur.focused?.path ?? null;
 
     if ((mode === "toggle" || mode === "range") && paths.length > 0) {
       const selection =
@@ -570,7 +675,7 @@ export function createNavigationController(deps: {
               cur.selection,
               entry.path,
               paths,
-              cur.focusedPath && parentDir(cur.focusedPath) === colPath ? cur.focusedPath : null,
+              focusedPath && parentDir(focusedPath) === colPath ? focusedPath : null,
             );
       await focusEntryInColumn(entry, columnIndex, { replaceUrl: true, colPath, selection });
       return;
@@ -586,15 +691,15 @@ export function createNavigationController(deps: {
     expand = false,
   ): string | null => {
     const cur = store.get();
-    const serverId = deps.getServerId();
     const colIdx = activeColIdx(cur);
-    const col = colIdx >= 0 ? deps.dirCache.getDir(serverId, cur.dirPaths[colIdx]!) : undefined;
+    const col = colIdx >= 0 ? cur.columns[colIdx] : undefined;
     if (!col) return null;
 
+    const focusedPath = cur.focused?.path ?? null;
     const entries = visibleEntries(col, cur);
     if (direction === "up" || direction === "down") {
       if (entries.length === 0) return null;
-      const rowIdx = cur.focusedPath ? entries.findIndex((e) => e.path === cur.focusedPath) : -1;
+      const rowIdx = focusedPath ? entries.findIndex((e) => e.path === focusedPath) : -1;
       const nextIdx =
         direction === "down"
           ? rowIdx === -1
@@ -605,12 +710,12 @@ export function createNavigationController(deps: {
       const selection = expand
         ? expandShiftSelection(
             cur.selection,
-            cur.focusedPath,
+            focusedPath,
             target.path,
             entries.map((e) => e.path),
           )
-        : stepFocusSelection(cur.selection, cur.focusedPath, target.path);
-      if (target.path === cur.focusedPath) {
+        : stepFocusSelection(cur.selection, focusedPath, target.path);
+      if (target.path === focusedPath) {
         if (selection !== cur.selection) store.set((s) => ({ ...s, selection }));
         return null;
       }
@@ -619,8 +724,7 @@ export function createNavigationController(deps: {
     }
 
     const targetColIdx = direction === "right" ? colIdx + 1 : colIdx - 1;
-    const targetColPath = cur.dirPaths[targetColIdx];
-    const targetCol = targetColPath ? deps.dirCache.getDir(serverId, targetColPath) : undefined;
+    const targetCol = cur.columns[targetColIdx];
     if (!targetCol) return null;
 
     const targetVisible = visibleEntries(targetCol, cur);
@@ -639,14 +743,14 @@ export function createNavigationController(deps: {
       }
       return null;
     }
-    if (target.path === cur.focusedPath) return null;
+    if (target.path === focusedPath) return null;
     void focusEntryInColumn(target, targetColIdx, { selection: resetSelection(target.path) });
     return target.path;
   };
 
   const toggleSelectPathInColumn = (colPath: string, entryPath: string) => {
     const cur = store.get();
-    const col = deps.dirCache.getDir(deps.getServerId(), colPath);
+    const col = cur.columns.find((c) => c.path === colPath);
     if (!col) return;
     const selection = toggleSelectionPath(
       cur.selection,
@@ -658,17 +762,19 @@ export function createNavigationController(deps: {
 
   const toggleFocusedSelection = () => {
     const cur = store.get();
-    const colPath = cur.focusedPath ? cur.dirPaths[activeColIdx(cur)] : undefined;
-    if (colPath && cur.focusedPath) toggleSelectPathInColumn(colPath, cur.focusedPath);
+    const focusedPath = cur.focused?.path ?? null;
+    const colPath = focusedPath ? cur.columns[activeColIdx(cur)]?.path : undefined;
+    if (colPath && focusedPath) toggleSelectPathInColumn(colPath, focusedPath);
   };
 
   const resetSelectionToFocused = () => {
     const cur = store.get();
+    const focusedPath = cur.focused?.path ?? null;
     const sel = cur.selection.selectedPaths;
-    const alreadyReset = cur.focusedPath
-      ? sel.length === 1 && sel[0] === cur.focusedPath
+    const alreadyReset = focusedPath
+      ? sel.length === 1 && sel[0] === focusedPath
       : sel.length === 0;
-    if (!alreadyReset) store.set((s) => ({ ...s, selection: resetSelection(cur.focusedPath) }));
+    if (!alreadyReset) store.set((s) => ({ ...s, selection: resetSelection(focusedPath) }));
   };
 
   const setSelection = (paths: string[], colPath?: string) => {
@@ -679,7 +785,7 @@ export function createNavigationController(deps: {
       }
       return;
     }
-    const col = colPath ? deps.dirCache.getDir(deps.getServerId(), colPath) : undefined;
+    const col = colPath ? cur.columns.find((c) => c.path === colPath) : undefined;
     const valid = col
       ? (() => {
           const set = new Set(visibleEntries(col, cur).map((e) => e.path));
@@ -696,22 +802,24 @@ export function createNavigationController(deps: {
   };
 
   const setInspectFolder = (next: FsEntry | null) => {
-    const inspectPath = next?.path ?? null;
-    if (next) deps.dirCache.seedStat(deps.getServerId(), next);
-    store.set((s) =>
-      s.inspectPath === inspectPath ? s : { ...s, inspectPath, cacheRev: s.cacheRev + 1 },
-    );
+    if (next) patchPreviewEntry(next);
+    store.set((s) => {
+      const columns = next ? patchEntryInColumns(s.columns, next) : s.columns;
+      const focused = next && s.focused?.path === next.path ? next : s.focused;
+      if (s.inspectFolder === next && columns === s.columns && focused === s.focused) return s;
+      return { ...s, columns, focused, inspectFolder: next };
+    });
   };
 
   const openFolderInfo = async (dirPath: string) => {
-    if (store.get().inspectPath === dirPath) {
+    if (store.get().inspectFolder?.path === dirPath) {
       setInspectFolder(null);
       return;
     }
     const serverId = deps.getServerId();
     const req = infoSlot.start();
     try {
-      const entry = await deps.dirCache.fetchStat(serverId, dirPath, req.signal);
+      const entry = await fetchStat(serverId, dirPath, req.signal);
       if (!req.signal.aborted && deps.getServerId() === serverId) setInspectFolder(entry);
     } catch (err) {
       if (!req.signal.aborted && !isAbortError(err)) {
@@ -723,9 +831,16 @@ export function createNavigationController(deps: {
   };
 
   const updateEntry = (updated: FsEntry) => {
-    if (deps.dirCache.patchEntry(deps.getServerId(), updated)) {
-      store.set((s) => ({ ...s, cacheRev: s.cacheRev + 1 }));
-    }
+    patchPreviewEntry(updated);
+    store.set((s) => {
+      const columns = patchEntryInColumns(s.columns, updated);
+      const focused = s.focused?.path === updated.path ? updated : s.focused;
+      const inspectFolder = s.inspectFolder?.path === updated.path ? updated : s.inspectFolder;
+      if (columns === s.columns && focused === s.focused && inspectFolder === s.inspectFolder) {
+        return s;
+      }
+      return { ...s, columns, focused, inspectFolder };
+    });
   };
 
   const refreshWatchedDir = async (
@@ -733,26 +848,31 @@ export function createNavigationController(deps: {
     retryOnChildChange = true,
   ): Promise<void> => {
     const serverId = deps.getServerId();
-    const signal = deps.getSessionSignal();
     const start = store.get();
-    const startIdx = start.dirPaths.indexOf(changedDir);
+    const startIdx = start.columns.findIndex((c) => c.path === changedDir);
     if (startIdx === -1) {
-      deps.dirCache.markStale(serverId, [changedDir]);
+      previewCache.delete(changedDir);
       return;
     }
 
-    const prevCol = deps.dirCache.getDir(serverId, changedDir);
-    const childPathAtStart = start.dirPaths[startIdx + 1];
+    const childPathAtStart = start.columns[startIdx + 1]?.path;
+    let slot = refreshSlots.get(changedDir);
+    if (!slot) {
+      slot = createAbortSlot(deps.getSessionSignal);
+      refreshSlots.set(changedDir, slot);
+    }
+    const req = slot.start();
 
     try {
-      const updated = await deps.dirCache.fetchDir(serverId, changedDir, { signal, force: true });
-      if (signal.aborted || deps.getServerId() !== serverId) return;
+      const updated = await fetchDir(serverId, changedDir, req.signal);
+      if (req.signal.aborted || deps.getServerId() !== serverId) return;
+      rememberListing(updated);
 
       const latest = store.get();
-      const idx = latest.dirPaths.indexOf(changedDir);
+      const idx = latest.columns.findIndex((c) => c.path === changedDir);
       if (idx === -1) return;
 
-      const childPath = latest.dirPaths[idx + 1];
+      const childPath = latest.columns[idx + 1]?.path;
       if (
         retryOnChildChange &&
         childPath &&
@@ -763,44 +883,49 @@ export function createNavigationController(deps: {
       }
 
       deps.onDirSynced(serverId, changedDir, updated.entries);
-      const outcome = reconcileWatchedDir(latest, changedDir, prevCol, updated);
+      const outcome = reconcileWatchedDir(latest, changedDir, updated);
       if (!outcome) return;
 
       if (outcome.vanishedChildPath) {
-        deps.dirCache.evictSubtree(serverId, [outcome.vanishedChildPath]);
+        evictPreviewSubtree([outcome.vanishedChildPath]);
       }
 
-      if (outcome.focusFallback) {
-        const { entry, colIdx, colPath, selection, filters, dirPaths } = outcome.focusFallback;
-        void focusEntryInColumn(entry, colIdx, {
+      if (outcome.focusFallbackColIdx !== undefined) {
+        const { focused, selection, filters, columns } = outcome.state;
+        void focusEntryInColumn(focused, outcome.focusFallbackColIdx, {
           replaceUrl: true,
-          colPath,
+          colPath: changedDir,
           selection,
           filters,
-          baseDirPaths: dirPaths,
-          bumpCacheRev: true,
+          baseColumns: columns,
         });
       } else {
+        pruneRefreshesToColumns(outcome.state.columns);
         store.set(outcome.state);
       }
 
       if (outcome.refreshInspectPath) {
         const target = outcome.refreshInspectPath;
         try {
-          await deps.dirCache.fetchStat(serverId, target, signal);
-          if (!signal.aborted && deps.getServerId() === serverId) {
-            store.set((s) => ({ ...s, cacheRev: s.cacheRev + 1 }));
-          }
+          const entry = await fetchStat(serverId, target, req.signal);
+          if (!req.signal.aborted && deps.getServerId() === serverId) updateEntry(entry);
         } catch (err) {
-          if (err instanceof ApiError && err.status === 404 && !signal.aborted) {
-            store.set((s) => (s.inspectPath === target ? { ...s, inspectPath: null } : s));
+          if (err instanceof ApiError && err.status === 404 && !req.signal.aborted) {
+            store.set((s) =>
+              s.inspectFolder?.path === target ? { ...s, inspectFolder: null } : s,
+            );
           }
         }
       }
     } catch (err) {
-      if (!signal.aborted && !isAbortError(err) && deps.getServerId() === serverId) {
+      if (!req.signal.aborted && !isAbortError(err) && deps.getServerId() === serverId) {
         const active = store.get().activePath;
         if (active) void loadChain(active, { replaceUrl: true });
+      }
+    } finally {
+      req.done();
+      if (!slot.hasActive() && refreshSlots.get(changedDir) === slot) {
+        refreshSlots.delete(changedDir);
       }
     }
   };
@@ -811,12 +936,13 @@ export function createNavigationController(deps: {
   ) => {
     if (removedPaths?.length) {
       deps.onReconcileClipbox(targetServerId, { selectPath, removedPaths });
-      deps.dirCache.evictSubtree(targetServerId, removedPaths);
     }
-    const uniqueDirs = [...new Set(dirs)];
-    deps.dirCache.markStale(targetServerId, uniqueDirs);
-
     if (deps.getSessionSignal().aborted || deps.getServerId() !== targetServerId) return;
+
+    if (removedPaths?.length) evictPreviewSubtree(removedPaths);
+    const uniqueDirs = [...new Set(dirs)];
+    for (const d of uniqueDirs) previewCache.delete(d);
+
     if (selectPath) {
       await loadChain(selectPath, { replaceUrl: true, revealSelected: true });
       return;
@@ -831,7 +957,7 @@ export function createNavigationController(deps: {
 
   return {
     store,
-    abortNavigation,
+    abortAll,
     resetForServerSwitch,
     loadChain,
     refreshWatchedDir,
@@ -854,11 +980,9 @@ export function createNavigationController(deps: {
       navigateTo: (targetPath: string, opts?: { replace?: boolean }) =>
         loadChain(targetPath, { clearFilter: true, replaceUrl: opts?.replace }),
       refreshAll: () => {
+        previewCache.clear();
         const active = store.get().activePath;
-        if (active) {
-          deps.dirCache.markStale(deps.getServerId());
-          void loadChain(active, { replaceUrl: true });
-        }
+        if (active) void loadChain(active, { replaceUrl: true });
       },
       updateEntry,
       applyMutation,
