@@ -728,9 +728,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         }}
       />
 
-      <VGroup noShrink pad={["sm", "none"]}>
-        <Line />
-      </VGroup>
+      <Line />
 
       {isServerConnecting ? (
         <VGroup isMax min_h={0} align="center" justify="center" pad="md">
@@ -828,7 +826,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
             ) : null)}
         </VGroup>
       ) : (
-        <Group isMax min_h={0} pad={["none", "xs"]} align="stretch" data-io-columns="">
+        <Group isMax min_h={0} pad="xs" align="stretch" data-io-columns="">
           <SplitGroup
             id="workspace"
             gap="none"
@@ -840,14 +838,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
                 show: !isInspectorFull,
                 content: (
                   <ScrollArea orientation="horizontal" fade={false} stickToRight>
-                    <Group
-                      ref={trackRef}
-                      isMax
-                      min_h={0}
-                      pad={["md", "xs"]}
-                      gap="sm"
-                      align="stretch"
-                    >
+                    <Group ref={trackRef} isMax min_h={0} pad="xs" gap="sm" align="stretch">
                       {columns.map((col, index) => {
                         const isActiveCol = index === activeContext.colIdx;
                         const nextCol = columns[index + 1];
@@ -888,7 +879,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
                 min_w: 14,
                 show: Boolean(inspectorNode),
                 content: inspectorNode && (
-                  <Group isMax min_h={0} pad={["md", "xs"]} align="stretch">
+                  <Group isMax min_h={0} pad="xs" align="stretch">
                     {inspectorNode}
                   </Group>
                 ),

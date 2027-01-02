@@ -335,14 +335,7 @@ export const InspectorColumn = ({
   const mediaSrc = fileUrl(entry.path, false, entry.mtimeMs, serverId);
 
   return (
-    <VCard
-      kind={isMobile || isFull ? "default" : "muted"}
-      w={isMobile ? "full" : undefined}
-      isMax
-      min_h={0}
-      pad="none"
-      data-io-inspector=""
-    >
+    <VCard w={isMobile ? "full" : undefined} isMax min_h={0} pad="none" data-io-inspector="">
       <Group pad={["sm", "md"]} align="center" justify="between" gap="sm" noShrink>
         <Group isMax min_w={0} align="center" gap="sm">
           {isMobile && onBack && (
