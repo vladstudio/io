@@ -7,6 +7,7 @@ import {
   type DirListing,
   type FavoritesResponse,
   type FsEntry,
+  type SearchesResponse,
   type ServersResponse,
   type TextPreviewResponse,
 } from "../shared/types";
@@ -14,6 +15,7 @@ import { ApiError, fetchJson, isAbortError } from "./hooks/useActivities";
 
 export const queryKeys = {
   servers: () => ["servers"] as const,
+  searches: () => ["searches"] as const,
   columns: (serverId: string) => ["s", serverId, "columns"] as const,
   ls: (serverId: string, dirPath: string) => ["s", serverId, "ls", dirPath] as const,
   stat: (serverId: string, path: string) => ["s", serverId, "stat", path] as const,
@@ -34,6 +36,13 @@ export const serversQuery = () => ({
   queryKey: queryKeys.servers(),
   queryFn: ({ signal }: { signal: AbortSignal }) =>
     fetchJson<ServersResponse>("/api/servers", { signal }),
+  staleTime: 0,
+});
+
+export const searchesQuery = () => ({
+  queryKey: queryKeys.searches(),
+  queryFn: ({ signal }: { signal: AbortSignal }) =>
+    fetchJson<SearchesResponse>("/api/searches", { signal }),
   staleTime: 0,
 });
 

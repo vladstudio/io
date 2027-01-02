@@ -1,38 +1,14 @@
-import { useEffect, useRef, useState } from "react";
-import {
-  AlertDialog,
-  Button,
-  Checkbox,
-  Dialog,
-  Group,
-  IconMagnifier,
-  Input,
-  Note,
-  ScrollArea,
-  Spinner,
-  Text,
-  Truncate,
-  VGroup,
-  toast,
-  useMobile,
-} from "vui";
-import {
-  apiUrl,
-  isDirEntry,
-  parentDir,
-  type FsEntry,
-  type SearchResponse,
-} from "../../shared/types";
-import { EntryIcon, EntryRowLabel } from "../fileIcon";
-import { fetchJson, postJson } from "../hooks/useActivities";
+import { useEffect, useState } from "react";
+import { AlertDialog, Button, Dialog, Group, Input, Note, Text, VGroup, toast } from "vui";
+import { apiUrl, isDirEntry, parentDir, type FsEntry } from "../../shared/types";
+import { postJson } from "../hooks/useActivities";
 import type { MutationResult } from "../store";
 
 export type DialogAction =
   | { kind: "mkdir"; dirPath: string }
   | { kind: "touch"; dirPath: string }
   | { kind: "rename"; entry: FsEntry }
-  | { kind: "delete"; entries: FsEntry[] }
-  | { kind: "search"; dirPath: string };
+  | { kind: "delete"; entries: FsEntry[] };
 
 type FormDialogAction = Extract<DialogAction, { kind: "mkdir" | "touch" | "rename" }>;
 
@@ -71,105 +47,39 @@ async function runFormAction(
   };
 }
 
-function relativeSearchPath(baseDir: string, entryPath: string): string {
-  if (baseDir === "/") return entryPath;
-  return entryPath.startsWith(`${baseDir}/`) ? entryPath.slice(baseDir.length + 1) : entryPath;
+function normalizeError(err: unknown): string {
+  return err instanceof Error ? err.message : "Operation failed";
 }
 
 interface ActionDialogsProps {
   serverId: string;
   action: DialogAction | null;
-  showHidden: boolean;
   onClose: () => void;
   onCompleted: (result: MutationResult) => void;
   onDeleteEntries: (entries: FsEntry[]) => void;
-  onNavigate: (path: string) => void;
 }
 
 export const ActionDialogs = ({
   serverId,
   action,
-  showHidden,
   onClose,
   onCompleted,
   onDeleteEntries,
-  onNavigate,
 }: ActionDialogsProps) => {
-  const isMobile = useMobile();
   const [value, setValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [includeIgnored, setIncludeIgnored] = useState(false);
-  const [searchData, setSearchData] = useState<SearchResponse | null>(null);
-  const [searching, setSearching] = useState(false);
-  const [searchIdx, setSearchIdx] = useState(0);
-  const [skipSearchFinalFocus, setSkipSearchFinalFocus] = useState(false);
-  const activeSearchRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    activeSearchRef.current?.scrollIntoView({ block: "nearest" });
-  }, [searchIdx, searchData]);
-
   const isDelete = action?.kind === "delete";
-  const isSearch = action?.kind === "search";
-  const isFormDialog = Boolean(action && !isDelete && !isSearch);
+  const isFormDialog = Boolean(action && !isDelete);
 
   useEffect(() => {
     setError(null);
     setSubmitting(false);
-    setSearchData(null);
-    setSearchIdx(0);
-    setIncludeIgnored(false);
-    if (action?.kind === "search") setSkipSearchFinalFocus(false);
     if (!action) setValue("");
     else if (action.kind === "rename") setValue(action.entry.name);
     else setValue("");
   }, [action]);
-
-  // Debounced scoped search
-  useEffect(() => {
-    if (action?.kind !== "search") return;
-    const query = value.trim();
-    if (!query) {
-      setSearchData(null);
-      setSearching(false);
-      return;
-    }
-
-    const ac = new AbortController();
-    const timer = setTimeout(async () => {
-      try {
-        setSearching(true);
-        setError(null);
-        const params = new URLSearchParams({
-          path: action.dirPath,
-          q: query,
-          hidden: showHidden ? "1" : "0",
-          ignored: includeIgnored ? "1" : "0",
-        });
-        const data = await fetchJson<SearchResponse>(apiUrl(`/api/search?${params}`, serverId), {
-          signal: ac.signal,
-        });
-        if (!ac.signal.aborted) {
-          setSearchData(data);
-          setSearchIdx(0);
-        }
-      } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        if (!ac.signal.aborted) {
-          setError(err instanceof Error ? err.message : "Search failed");
-        }
-      } finally {
-        if (!ac.signal.aborted) setSearching(false);
-      }
-    }, 150);
-
-    return () => {
-      clearTimeout(timer);
-      ac.abort();
-    };
-  }, [action, value, showHidden, includeIgnored, serverId]);
 
   const closeDialog = () => {
     if (document.activeElement instanceof HTMLElement) {
@@ -179,7 +89,7 @@ export const ActionDialogs = ({
   };
 
   const submitForm = async () => {
-    if (!action || action.kind === "delete" || action.kind === "search" || submitting) return;
+    if (!action || action.kind === "delete" || submitting) return;
     const trimmed = value.trim();
     if (!trimmed) {
       setError("Value cannot be empty");
@@ -196,7 +106,7 @@ export const ActionDialogs = ({
         onCompleted(outcome.result);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Operation failed");
+      setError(normalizeError(err));
     } finally {
       setSubmitting(false);
     }
@@ -223,56 +133,8 @@ export const ActionDialogs = ({
 
   const formSubmitLabel = action?.kind === "rename" ? "Rename" : "Create";
 
-  const searchResults = searchData?.results ?? [];
-  const selectSearchResult = (entry: FsEntry) => {
-    setSkipSearchFinalFocus(true);
-    closeDialog();
-    onNavigate(entry.path);
-  };
-
   const deleteEntries = action?.kind === "delete" ? action.entries : [];
   const deleteHasDir = deleteEntries.some((e) => isDirEntry(e));
-
-  const searchResultsBody = searchData && (
-    <VGroup gap="xs" pad={isMobile ? ["xs", "none"] : "xs"}>
-      {searchResults.length === 0 ? (
-        <Group pad="md" justify="center">
-          <Text size="xs" kind="muted">
-            No matches found
-          </Text>
-        </Group>
-      ) : (
-        searchResults.map((entry, idx) => (
-          <Button
-            ref={idx === searchIdx ? activeSearchRef : undefined}
-            key={entry.path}
-            kind="ghost"
-            isSelected={idx === searchIdx}
-            size="sm"
-            w="full"
-            justify="between"
-            align="center"
-            onClick={() => selectSearchResult(entry)}
-          >
-            <Group isMax min_w={0} align="center" gap="sm">
-              <EntryIcon entry={entry} />
-              <EntryRowLabel
-                name={entry.name}
-                subPath={relativeSearchPath(searchData.dir, entry.path)}
-                isMobile={isMobile}
-                isBold={idx === searchIdx}
-              />
-            </Group>
-          </Button>
-        ))
-      )}
-      {searchData.capped && (
-        <Note kind="muted" size="xs">
-          Showing first {searchResults.length} matches. Narrow your query for more.
-        </Note>
-      )}
-    </VGroup>
-  );
 
   return (
     <>
@@ -320,80 +182,6 @@ export const ActionDialogs = ({
             )}
           </VGroup>
         </form>
-      </Dialog>
-
-      <Dialog
-        w={24}
-        state={[isSearch, (open) => !open && closeDialog()]}
-        finalFocus={skipSearchFinalFocus ? false : undefined}
-        header={
-          <Group align="center" gap="sm" min_w={0}>
-            <Text size="md" isBold>
-              <Truncate>
-                {action?.kind === "search" ? `Search in ${action.dirPath}` : "Search"}
-              </Truncate>
-            </Text>
-          </Group>
-        }
-      >
-        <VGroup
-          gap="sm"
-          onKeyDown={(e) => {
-            if (e.key === "ArrowDown" && searchResults.length > 0) {
-              e.preventDefault();
-              setSearchIdx((i) => Math.min(i + 1, searchResults.length - 1));
-            } else if (e.key === "ArrowUp" && searchResults.length > 0) {
-              e.preventDefault();
-              setSearchIdx((i) => Math.max(i - 1, 0));
-            } else if (
-              e.key === "Enter" &&
-              searchResults[searchIdx] &&
-              !(e.target instanceof Element && e.target.closest("button:not([role='checkbox'])"))
-            ) {
-              e.preventDefault();
-              selectSearchResult(searchResults[searchIdx]!);
-            }
-          }}
-        >
-          <Input
-            autoFocus
-            size="sm"
-            placeholder="Name or glob (e.g. *.tsx)"
-            ariaLabel="Search files and folders"
-            leftSlot={<IconMagnifier size="xs" kind="muted" />}
-            rightSlot={searching ? <Spinner size="xs" /> : undefined}
-            state={[
-              value,
-              (next) => {
-                setValue(next);
-                if (error) setError(null);
-              },
-            ]}
-          />
-
-          <Checkbox id="io-search-ignored" size="xs" state={[includeIgnored, setIncludeIgnored]}>
-            <Text size="xs" kind="muted">
-              Include node_modules, .git &amp; build folders
-            </Text>
-          </Checkbox>
-
-          {error && (
-            <Note kind="danger" size="xs">
-              {error}
-            </Note>
-          )}
-
-          {searchResultsBody &&
-            (isMobile ? (
-              searchResultsBody
-            ) : (
-              <VGroup max_h={14} min_h={0}>
-                <ScrollArea orientation="vertical" isMax min_h={0}>
-                  {searchResultsBody}
-                </ScrollArea>
-              </VGroup>
-            ))}
-        </VGroup>
       </Dialog>
 
       <AlertDialog

@@ -1,4 +1,7 @@
 import { posix } from "node:path";
+import type { SearchFilter } from "./search";
+
+export type { SearchFileType, SearchFilter } from "./search";
 
 export type EntryKind = "dir" | "file" | "symlink" | "other";
 
@@ -109,7 +112,36 @@ export type ClientWsMessage = {
 export type ServerWsMessage =
   | { type: "changed"; dir: string; event: string; filename: string | null }
   | { type: "error"; dir: string; message: string }
-  | { type: "favoritesChanged" };
+  | { type: "favoritesChanged" }
+  | { type: "searchesChanged" };
+
+export interface SavedSearch {
+  id: string;
+  name: string;
+  kind: "filter" | "ai";
+  query: string;
+  regex?: boolean;
+}
+
+export interface SearchesResponse {
+  searches: SavedSearch[];
+  aiConfigured: boolean;
+  aiModel?: string;
+}
+
+export type AiSearchResponse =
+  | {
+      kind: "filter";
+      query: string;
+      label?: string;
+      filter: SearchFilter;
+      search: SearchResponse;
+    }
+  | {
+      kind: "answer";
+      answer: string;
+      entries: FsEntry[];
+    };
 
 export interface IoConfig {
   favorites: string[];

@@ -8,16 +8,25 @@ import {
   type FavoritesResponse,
   type HealthResponse,
   type RestartResponse,
+  type SavedSearch,
+  type SearchesResponse,
   type ServerInfo,
   type ServerWsMessage,
   type ServersResponse,
 } from "../../shared/types";
-import { favoritesQuery, queryKeys, serversQuery } from "../query";
-import { createAbortSlot, createStore, readUrlLocation, writeUrlLocation } from "../store";
+import { favoritesQuery, queryKeys, searchesQuery, serversQuery } from "../query";
+import {
+  createAbortSlot,
+  createStore,
+  readUrlLocation,
+  writeUrlLocation,
+  type UrlSearchState,
+} from "../store";
 import { ApiError, fetchJson, isAbortError } from "./useActivities";
 
 const DEFAULT_SERVERS: ServerInfo[] = [LOCAL_SERVER];
 const EMPTY_FAVORITES: FavoriteEntry[] = [];
+const EMPTY_SEARCHES: SavedSearch[] = [];
 
 export interface ServerSessionState {
   serverId: string;
@@ -28,16 +37,20 @@ export interface ServerSessionState {
   favorites: FavoriteEntry[];
   favoritesLoading: boolean;
   favoritesError: string | null;
+  searches: SavedSearch[];
+  aiConfigured: boolean;
+  aiModel?: string;
 }
 
 export interface ServerSessionDeps {
   queryClient: QueryClient;
   getWatchedDirs: () => string[];
   getActivePath: () => string;
+  getSearch?: () => UrlSearchState | null;
   onReset: (prevServerId: string) => void;
   onReady: (
     targetPath: string | null,
-    opts: { replaceUrl: boolean; clearFilter: boolean },
+    opts: { replaceUrl: boolean; clearFilter: boolean; search?: UrlSearchState | null },
   ) => Promise<boolean> | void;
   onWsEvent: (
     ev: { type: "changed"; dir: string } | { type: "reconnected"; serverId: string },
@@ -63,11 +76,14 @@ export function createServerSession(deps: ServerSessionDeps) {
     favorites: EMPTY_FAVORITES,
     favoritesLoading: false,
     favoritesError: null,
+    searches: EMPTY_SEARCHES,
+    aiConfigured: false,
   });
 
   const lastPathByServer = new Map<string, string>();
   let pendingTargetPath: string | null = initial.path;
   let pendingClearFilter = initial.serverId !== LOCAL_SERVER_ID;
+  let pendingSearch: UrlSearchState | null = initial.search ?? null;
 
   let mountedAc = new AbortController();
   let sessionAc = new AbortController();
@@ -120,6 +136,11 @@ export function createServerSession(deps: ServerSessionDeps) {
           : "Failed to load favorites"
         : null;
 
+    const searchState = queryClient.getQueryState<SearchesResponse>(queryKeys.searches());
+    const searches = searchState?.data?.searches ?? EMPTY_SEARCHES;
+    const aiConfigured = searchState?.data?.aiConfigured ?? false;
+    const aiModel = searchState?.data?.aiModel;
+
     const prevServers = store.get().servers;
     store.set((s) => {
       if (
@@ -129,7 +150,10 @@ export function createServerSession(deps: ServerSessionDeps) {
         s.configError === configError &&
         s.favorites === favorites &&
         s.favoritesLoading === favoritesLoading &&
-        s.favoritesError === favoritesError
+        s.favoritesError === favoritesError &&
+        s.searches === searches &&
+        s.aiConfigured === aiConfigured &&
+        s.aiModel === aiModel
       ) {
         return s;
       }
@@ -142,6 +166,9 @@ export function createServerSession(deps: ServerSessionDeps) {
         favorites,
         favoritesLoading,
         favoritesError,
+        searches,
+        aiConfigured,
+        aiModel,
       };
     });
     if (servers !== prevServers && !mountedAc.signal.aborted) syncConnected(servers);
@@ -163,6 +190,55 @@ export function createServerSession(deps: ServerSessionDeps) {
       return mountedAc.signal.aborted ? null : res;
     } catch {
       return null;
+    }
+  };
+
+  const refreshSearches = async (): Promise<SearchesResponse | null> => {
+    try {
+      const res = await queryClient.fetchQuery(searchesQuery());
+      return mountedAc.signal.aborted ? null : res;
+    } catch {
+      return null;
+    }
+  };
+
+  const saveSearch = async (input: {
+    name: string;
+    kind: "filter" | "ai";
+    query: string;
+    regex?: boolean;
+  }): Promise<boolean> => {
+    try {
+      const res = await fetchJson<SearchesResponse>("/api/searches", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+        signal: mountedAc.signal,
+      });
+      if (!mountedAc.signal.aborted) {
+        queryClient.setQueryData<SearchesResponse>(queryKeys.searches(), res);
+      }
+      toast(`Saved "${input.name.trim()}"`);
+      return true;
+    } catch (err) {
+      if (isAbortError(err)) return false;
+      toast.error(err instanceof Error ? err.message : "Failed to save search");
+      return false;
+    }
+  };
+
+  const deleteSearch = async (id: string): Promise<void> => {
+    try {
+      const res = await fetchJson<SearchesResponse>(
+        `/api/searches?${new URLSearchParams({ id })}`,
+        { method: "DELETE", signal: mountedAc.signal },
+      );
+      if (!mountedAc.signal.aborted) {
+        queryClient.setQueryData<SearchesResponse>(queryKeys.searches(), res);
+      }
+    } catch (err) {
+      if (isAbortError(err)) return;
+      toast.error(err instanceof Error ? err.message : "Failed to delete search");
     }
   };
 
@@ -267,6 +343,7 @@ export function createServerSession(deps: ServerSessionDeps) {
         syncWatchedDirs(deps.getWatchedDirs(), true);
         if (hasConnectedOnce) {
           void refreshFavorites();
+          void refreshSearches();
           deps.onWsEvent({ type: "reconnected", serverId: wsServerId });
         }
         hasConnectedOnce = true;
@@ -278,6 +355,7 @@ export function createServerSession(deps: ServerSessionDeps) {
           const msg = JSON.parse(String(ev.data)) as ServerWsMessage;
           if (msg.type === "changed") deps.onWsEvent({ type: "changed", dir: msg.dir });
           else if (msg.type === "favoritesChanged") void refreshFavorites();
+          else if (msg.type === "searchesChanged") void refreshSearches();
         } catch {
           // ignore malformed event
         }
@@ -359,7 +437,7 @@ export function createServerSession(deps: ServerSessionDeps) {
 
   const startConnection = (
     targetPath: string | null,
-    opts: { replaceUrl: boolean; clearFilter: boolean },
+    opts: { replaceUrl: boolean; clearFilter: boolean; search?: UrlSearchState | null },
   ) => {
     startWs();
     void refreshFavorites();
@@ -382,6 +460,7 @@ export function createServerSession(deps: ServerSessionDeps) {
     stopWs();
     pendingTargetPath = null;
     pendingClearFilter = clearFilter;
+    pendingSearch = null;
     store.set((s) => ({ ...s, serverId: nextServerId, wsConnected: true }));
     syncFromCache(nextServerId);
     deps.onReset(prevServerId);
@@ -394,7 +473,13 @@ export function createServerSession(deps: ServerSessionDeps) {
       replaceUrl = false,
       rememberCurrent = true,
       clearFilter = true,
-    }: { replaceUrl?: boolean; rememberCurrent?: boolean; clearFilter?: boolean } = {},
+      search = null,
+    }: {
+      replaceUrl?: boolean;
+      rememberCurrent?: boolean;
+      clearFilter?: boolean;
+      search?: UrlSearchState | null;
+    } = {},
   ) => {
     if (getServerId() !== nextServerId) {
       resetSession(nextServerId, { rememberCurrent, clearFilter });
@@ -404,7 +489,8 @@ export function createServerSession(deps: ServerSessionDeps) {
 
     const knownSrv = getServer(nextServerId);
     pendingTargetPath = targetPath ?? knownSrv?.defaultPath ?? null;
-    writeUrlLocation(pendingTargetPath, nextServerId, replaceUrl);
+    pendingSearch = search;
+    writeUrlLocation(pendingTargetPath, nextServerId, replaceUrl, pendingSearch);
 
     const signal = sessionAc.signal;
     if (store.get().serversLoading || !knownSrv) {
@@ -424,6 +510,7 @@ export function createServerSession(deps: ServerSessionDeps) {
     await startConnection(pendingTargetPath ?? srv.defaultPath ?? null, {
       replaceUrl: true,
       clearFilter: pendingClearFilter,
+      search: pendingSearch,
     });
   };
 
@@ -442,9 +529,13 @@ export function createServerSession(deps: ServerSessionDeps) {
     if (!ok || signal.aborted || getServerId() !== targetServerId) return;
 
     const activePath = deps.getActivePath();
+    const loc = !activePath ? readUrlLocation() : null;
     const targetPath =
-      activePath || pendingTargetPath || readUrlLocation().path || defaultPathFor(targetServerId);
-    await startConnection(targetPath, { replaceUrl: true, clearFilter: !activePath });
+      activePath || pendingTargetPath || loc?.path || defaultPathFor(targetServerId);
+    const search = activePath
+      ? (deps.getSearch?.() ?? null)
+      : (pendingSearch ?? loc?.search ?? null);
+    await startConnection(targetPath, { replaceUrl: true, clearFilter: !activePath, search });
   };
 
   const sleep = (ms: number, signal: AbortSignal) =>
@@ -525,12 +616,13 @@ export function createServerSession(deps: ServerSessionDeps) {
             }
             if (signal.aborted || getServerId() !== targetServerId) return;
             const activePath = deps.getActivePath();
+            const loc = !activePath ? readUrlLocation() : null;
             const targetPath =
-              activePath ||
-              pendingTargetPath ||
-              readUrlLocation().path ||
-              defaultPathFor(targetServerId);
-            await startConnection(targetPath, { replaceUrl: true, clearFilter: false });
+              activePath || pendingTargetPath || loc?.path || defaultPathFor(targetServerId);
+            const search = activePath
+              ? (deps.getSearch?.() ?? null)
+              : (pendingSearch ?? loc?.search ?? null);
+            await startConnection(targetPath, { replaceUrl: true, clearFilter: false, search });
             toast(`Restarted ${label}`);
             return;
           }
@@ -585,6 +677,7 @@ export function createServerSession(deps: ServerSessionDeps) {
       const key = event.query.queryKey;
       if (
         key[0] === "servers" ||
+        key[0] === "searches" ||
         (key[0] === "s" && key[1] === getServerId() && key[2] === "favorites")
       ) {
         syncFromCache();
@@ -599,14 +692,20 @@ export function createServerSession(deps: ServerSessionDeps) {
           replaceUrl: true,
           rememberCurrent: false,
           clearFilter: true,
+          search: loc.search ?? null,
         });
         return;
       }
       if (isServerReady(cur)) {
-        void deps.onReady(loc.path, { replaceUrl: true, clearFilter: true });
+        void deps.onReady(loc.path, {
+          replaceUrl: true,
+          clearFilter: true,
+          search: loc.search ?? null,
+        });
       } else {
         pendingTargetPath = loc.path;
         pendingClearFilter = true;
+        pendingSearch = loc.search ?? null;
       }
     };
     window.addEventListener("popstate", onPopState);
@@ -614,14 +713,20 @@ export function createServerSession(deps: ServerSessionDeps) {
     const loc = readUrlLocation();
     syncFromCache(loc.serverId);
     syncConnected(store.get().servers);
+    void refreshSearches();
     if (loc.serverId === LOCAL_SERVER_ID) {
       void refreshServers();
-      void startConnection(loc.path, { replaceUrl: true, clearFilter: false });
+      void startConnection(loc.path, {
+        replaceUrl: true,
+        clearFilter: false,
+        search: loc.search ?? null,
+      });
     } else {
       void activateServer(loc.serverId, loc.path, {
         replaceUrl: true,
         rememberCurrent: false,
         clearFilter: true,
+        search: loc.search ?? null,
       });
     }
 
@@ -654,6 +759,11 @@ export function createServerSession(deps: ServerSessionDeps) {
     favoriteActions: {
       refreshFavorites,
       toggleFavorites,
+    },
+    searchActions: {
+      refreshSearches,
+      saveSearch,
+      deleteSearch,
     },
   };
 }

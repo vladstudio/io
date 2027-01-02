@@ -8,6 +8,7 @@ import {
   open,
   readdir,
   readlink,
+  realpath,
   rename,
   rm,
   rmdir,
@@ -20,6 +21,15 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { posix } from "node:path";
 import {
+  compileSearchRegex,
+  hasSearchCriteria,
+  matchesFileType,
+  normalizeExtensions,
+  normalizeSearchType,
+  parseDurationCutoffMs,
+  validateSearchRegex,
+} from "../shared/search";
+import {
   compareEntries,
   fileExtension,
   isDirEntry,
@@ -30,6 +40,7 @@ import {
   type EntryKind,
   type FsEntry,
   type PreparedArchiveResponse,
+  type SearchFilter,
   type SearchResponse,
   type SortBy,
   type SortDir,
@@ -1090,28 +1101,168 @@ export async function resolveColumns(
 
 const SEARCH_MAX_RESULTS = 100;
 const SEARCH_MAX_VISITED = 10_000;
+const SEARCH_MAX_COLLECT_SORTED = 2000;
 const SEARCH_TIMEOUT_MS = 2000;
+const MAX_CONTENT_SEARCH_BYTES = 1024 * 1024;
 const SKIP_SEARCH_DIRS = new Set(["node_modules", ".git", "dist", "target", ".next"]);
+
+export interface SearchOptions extends Omit<SearchFilter, "q"> {
+  showHidden?: boolean;
+  includeIgnored?: boolean;
+  limit?: number;
+  signal?: AbortSignal;
+  nowMs?: number;
+}
+
+async function fileContainsText(
+  absPath: string,
+  size: number,
+  matcher: string | RegExp,
+): Promise<boolean> {
+  if (size <= 0 || size > MAX_CONTENT_SEARCH_BYTES) return false;
+  try {
+    const bytes = await Bun.file(absPath).slice(0, MAX_TEXT_PREVIEW_BYTES).bytes();
+    if (isBinaryBuffer(bytes)) return false;
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    return typeof matcher === "string" ? text.toLowerCase().includes(matcher) : matcher.test(text);
+  } catch {
+    return false;
+  }
+}
 
 export async function searchEntries(
   dirPath: string,
-  rawQuery: string,
-  {
-    showHidden = true,
-    includeIgnored = false,
-    limit = SEARCH_MAX_RESULTS,
-    signal,
-  }: { showHidden?: boolean; includeIgnored?: boolean; limit?: number; signal?: AbortSignal } = {},
+  rawQueryOrFilter: string | SearchFilter,
+  options: SearchOptions = {},
 ): Promise<SearchResponse> {
-  const dir = (await requireDirectory(dirPath)).path;
-  const query = rawQuery.trim();
-  if (!query) return { dir, query: "", results: [], capped: false };
+  const filter: SearchFilter =
+    typeof rawQueryOrFilter === "string" ? { q: rawQueryOrFilter } : rawQueryOrFilter;
+  const baseDir = (await requireDirectory(dirPath)).path;
+  const rawSubpath = (options.subpath ?? filter.subpath)?.trim().replace(/^\/+|\/+$/g, "");
+  let dir = baseDir;
+  if (rawSubpath) {
+    if (rawSubpath.includes("\0")) throw new PathError(400, "Invalid subpath");
+    const candidate = posix.resolve(baseDir, rawSubpath);
+    if (!isPathWithinRoot(candidate, baseDir)) {
+      throw new PathError(400, "Subpath escapes search root");
+    }
+    try {
+      dir = (await requireDirectory(candidate)).path;
+    } catch {
+      return { dir: baseDir, query: (filter.q ?? "").trim(), results: [], capped: false };
+    }
+    const [realBase, realDir] = await Promise.all([realpath(baseDir), realpath(dir)]);
+    if (!isPathWithinRoot(realDir, realBase)) {
+      throw new PathError(400, "Subpath escapes search root");
+    }
+  }
 
-  const hasGlob = /[*?[\]{}]/.test(query);
-  const glob = hasGlob ? new Bun.Glob(query) : null;
+  const query = (filter.q ?? "").trim();
+  const regex = options.regex ?? filter.regex ?? false;
+  const subpath = rawSubpath || undefined;
+  const type = normalizeSearchType(options.type ?? filter.type);
+  const extList = normalizeExtensions(options.ext ?? filter.ext);
+  const extSet = extList ? new Set(extList) : null;
+  const nowMs = options.nowMs ?? Date.now();
+  const newerSpec = options.newerThan ?? filter.newerThan;
+  const olderSpec = options.olderThan ?? filter.olderThan;
+  const newerCutoff = newerSpec ? parseDurationCutoffMs(newerSpec, nowMs) : null;
+  const olderCutoff = olderSpec ? parseDurationCutoffMs(olderSpec, nowMs) : null;
+  const minSize = options.minSize ?? filter.minSize;
+  const maxSize = options.maxSize ?? filter.maxSize;
+  const rawContent = (options.content ?? filter.content)?.trim() || "";
+  const contentNeedle = regex ? "" : rawContent.toLowerCase();
+  const sortBy: SortBy = options.sortBy ?? filter.sortBy ?? "name";
+  const sortDir: SortDir =
+    options.sortDir ?? filter.sortDir ?? (sortBy === "name" ? "asc" : "desc");
+  const showHidden = options.showHidden ?? filter.hidden ?? true;
+  const includeIgnored = options.includeIgnored ?? filter.ignored ?? false;
+  const limit = options.limit ?? SEARCH_MAX_RESULTS;
+  const signal = options.signal;
+
+  const normalizedFilter: SearchFilter = {
+    ...(query && { q: query }),
+    ...(regex && { regex: true }),
+    ...(subpath && { subpath }),
+    ...(type && { type }),
+    ...(extList && { ext: extList }),
+    ...(newerSpec && { newerThan: newerSpec }),
+    ...(olderSpec && { olderThan: olderSpec }),
+    ...(minSize !== undefined && { minSize }),
+    ...(maxSize !== undefined && { maxSize }),
+    ...(rawContent && { content: rawContent }),
+    sortBy,
+    sortDir,
+  };
+
+  if (!hasSearchCriteria(normalizedFilter)) {
+    return { dir, query: "", results: [], capped: false };
+  }
+
+  const compileOptionalRegex = (pattern: string): RegExp | null => {
+    if (!regex || !pattern) return null;
+    const err = validateSearchRegex(pattern);
+    if (err) throw new PathError(400, err);
+    return compileSearchRegex(pattern);
+  };
+  const queryRegex = compileOptionalRegex(query);
+  const contentRegex = compileOptionalRegex(rawContent);
+
+  const hasGlob = !regex && query ? /[*?[\]{}]/.test(query) : false;
+  const matchRelPath = query.includes("/");
+  const glob = !regex && query && hasGlob ? new Bun.Glob(query) : null;
   const needle = query.toLowerCase();
+  const basePrefixLen = baseDir === "/" ? 1 : baseDir.length + 1;
   const maxResults = Math.min(Math.max(1, limit), SEARCH_MAX_RESULTS);
+  const needsFullSort = sortBy !== "name" || sortDir !== "asc";
+  const collectLimit = needsFullSort ? SEARCH_MAX_COLLECT_SORTED : maxResults;
   const startedInsideSkipped = dir.split("/").some((seg) => SKIP_SEARCH_DIRS.has(seg));
+
+  const matchesDirentPrefilter = (
+    name: string,
+    fullPath: string,
+    isDir: boolean,
+    isFile: boolean,
+    isLink: boolean,
+  ) => {
+    if (query) {
+      const target = matchRelPath ? fullPath.slice(basePrefixLen) : name;
+      if (queryRegex) {
+        if (!queryRegex.test(target)) return false;
+      } else if (!(glob ? glob.match(target) : target.toLowerCase().includes(needle))) {
+        return false;
+      }
+    }
+    if (isLink) return true;
+    if (extSet) {
+      if (!isFile) return false;
+      if (!extSet.has(fileExtension(name))) return false;
+    }
+    if ((contentNeedle || contentRegex) && !isFile) return false;
+    if (type) {
+      if (type === "symlink") return false;
+      if (type === "dir") return isDir;
+      if (!isFile) return false;
+      if (type !== "file" && !matchesFileType({ name, kind: "file" }, type)) return false;
+    }
+    return true;
+  };
+
+  const matchesStattedEntry = async (entry: FsEntry): Promise<boolean> => {
+    if (type && !matchesFileType(entry, type)) return false;
+    if (extSet && (!isFileEntry(entry) || !extSet.has(fileExtension(entry.name)))) return false;
+    if (newerCutoff !== null && entry.mtimeMs < newerCutoff) return false;
+    if (olderCutoff !== null && entry.mtimeMs > olderCutoff) return false;
+    if (minSize !== undefined && (!isFileEntry(entry) || entry.size < minSize)) return false;
+    if (maxSize !== undefined && (!isFileEntry(entry) || entry.size > maxSize)) return false;
+    if (contentRegex || contentNeedle) {
+      if (!isFileEntry(entry) || entry.broken) return false;
+      if (!(await fileContainsText(entry.path, entry.size, contentRegex ?? contentNeedle))) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   const results: FsEntry[] = [];
   const queue: string[] = [dir];
@@ -1120,7 +1271,7 @@ export async function searchEntries(
   let capped = false;
   const deadline = Date.now() + SEARCH_TIMEOUT_MS;
 
-  while (head < queue.length && results.length < maxResults) {
+  while (head < queue.length && results.length < collectLimit) {
     if (signal?.aborted) break;
     if (visited >= SEARCH_MAX_VISITED || Date.now() > deadline) {
       capped = true;
@@ -1146,7 +1297,9 @@ export async function searchEntries(
 
       if (d.isDirectory()) queue.push(fullPath);
 
-      if (glob ? glob.match(d.name) : d.name.toLowerCase().includes(needle)) {
+      if (
+        matchesDirentPrefilter(d.name, fullPath, d.isDirectory(), d.isFile(), d.isSymbolicLink())
+      ) {
         matchedPaths.push(fullPath);
       }
 
@@ -1156,16 +1309,21 @@ export async function searchEntries(
       }
     }
 
-    for (let i = 0; i < matchedPaths.length && results.length < maxResults;) {
+    for (let i = 0; i < matchedPaths.length && results.length < collectLimit;) {
       if (signal?.aborted) break;
-      const remaining = maxResults - results.length;
-      const batch = matchedPaths.slice(i, i + Math.min(STAT_BATCH_SIZE, remaining));
+      const batch = matchedPaths.slice(i, i + STAT_BATCH_SIZE);
       i += batch.length;
-      const settled = await Promise.all(batch.map((p) => statResolved(p).catch(() => null)));
+      const settled = await Promise.all(
+        batch.map(async (p) => {
+          const entry = await statResolved(p).catch(() => null);
+          if (!entry) return null;
+          return (await matchesStattedEntry(entry)) ? entry : null;
+        }),
+      );
       for (const entry of settled) {
         if (!entry) continue;
         results.push(entry);
-        if (results.length >= maxResults) {
+        if (results.length >= collectLimit) {
           capped = true;
           break;
         }
@@ -1173,6 +1331,10 @@ export async function searchEntries(
     }
   }
 
-  sortEntries(results, "name", "asc");
-  return { dir, query, results, capped };
+  sortEntries(results, sortBy, sortDir);
+  if (results.length > maxResults) {
+    capped = true;
+    results.length = maxResults;
+  }
+  return { dir: baseDir, query, results, capped };
 }

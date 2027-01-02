@@ -7,8 +7,23 @@ import {
   type FsEntry,
 } from "../shared/types";
 import { getColumnFilter, type ColumnFilters } from "./hooks/columnFilters";
+import { getSearchPrefixEnd } from "./hooks/useNavigation";
 
-export type MobileUpTarget = { kind: "close-inspect-folder" } | { kind: "navigate"; path: string };
+export type MobileUpTarget =
+  | { kind: "close-inspect-folder" }
+  | { kind: "close-search-inspector" }
+  | { kind: "close-search" }
+  | { kind: "navigate"; path: string; preserveSearch?: boolean };
+
+function isInSearchSuffix(columns: readonly DirListing[], searchRootPath: string | null): boolean {
+  if (!searchRootPath) return false;
+  const leafColIdx = columns.length - 1;
+  const leafColumn = leafColIdx >= 0 ? columns[leafColIdx] : undefined;
+  const prefixEnd = getSearchPrefixEnd(columns, searchRootPath);
+  return Boolean(
+    leafColumn && prefixEnd >= 0 && leafColIdx > prefixEnd && leafColumn.path !== searchRootPath,
+  );
+}
 
 export interface MobileViewState {
   leafColIdx: number;
@@ -33,12 +48,14 @@ export function resolveMobileViewState({
   inspectFolder,
   batchSelectedEntries,
   filters,
+  searchRootPath = null,
 }: {
   columns: readonly DirListing[];
   focused: FsEntry | null;
   inspectFolder: FsEntry | null;
   batchSelectedEntries: readonly FsEntry[];
   filters: ColumnFilters;
+  searchRootPath?: string | null;
 }): MobileViewState {
   const leafColIdx = columns.length - 1;
   const leafColumn = leafColIdx >= 0 ? columns[leafColIdx] : undefined;
@@ -68,6 +85,21 @@ export function resolveMobileViewState({
     };
   }
 
+  if (searchRootPath && !isInSearchSuffix(columns, searchRootPath)) {
+    return {
+      leafColIdx,
+      leafColumn,
+      inspectorEntry: null,
+      leafSelectedEntries,
+      activeColumn: leafColumn,
+      activeColIdx: leafColIdx,
+      focused: focused && focused.path !== "/" ? focused : null,
+      batchSelectedEntries: [...batchSelectedEntries],
+      selectedPaths: batchSelectedEntries.map((e) => e.path),
+      filter: "",
+    };
+  }
+
   return {
     leafColIdx,
     leafColumn,
@@ -87,11 +119,30 @@ export function resolveMobileUpTarget({
   inspectFolder,
   inspectorEntry,
   leafColumn,
+  columns = [],
+  searchRootPath = null,
 }: {
   inspectFolder: FsEntry | null;
   inspectorEntry: FsEntry | null;
   leafColumn: DirListing | undefined;
+  columns?: readonly DirListing[];
+  searchRootPath?: string | null;
 }): MobileUpTarget | null {
+  if (searchRootPath) {
+    if (isInSearchSuffix(columns, searchRootPath)) {
+      if (inspectFolder) return { kind: "close-inspect-folder" };
+      if (inspectorEntry && inspectorEntry.path !== "/") {
+        return { kind: "navigate", path: parentDir(inspectorEntry.path), preserveSearch: true };
+      }
+      const leafColIdx = columns.length - 1;
+      const prefixEnd = getSearchPrefixEnd(columns, searchRootPath);
+      if (leafColIdx > prefixEnd + 1 && leafColumn && leafColumn.path !== "/") {
+        return { kind: "navigate", path: parentDir(leafColumn.path), preserveSearch: true };
+      }
+      return { kind: "close-search-inspector" };
+    }
+    return inspectorEntry ? { kind: "close-search-inspector" } : { kind: "close-search" };
+  }
   if (inspectFolder) return { kind: "close-inspect-folder" };
   if (inspectorEntry && inspectorEntry.path !== "/") {
     return { kind: "navigate", path: parentDir(inspectorEntry.path) };
@@ -197,14 +248,26 @@ export function navigateUpMobile(
   target: MobileUpTarget,
   {
     closeInspectFolder,
+    closeSearchInspector,
+    closeSearch,
     navigate,
   }: {
     closeInspectFolder: () => void;
-    navigate: (path: string, opts?: { replace?: boolean }) => void;
+    closeSearchInspector?: () => void;
+    closeSearch?: () => void;
+    navigate: (path: string, opts?: { replace?: boolean; preserveSearch?: boolean }) => void;
   },
 ): void {
   if (target.kind === "close-inspect-folder") {
     closeInspectFolder();
+    return;
+  }
+  if (target.kind === "close-search-inspector") {
+    closeSearchInspector?.();
+    return;
+  }
+  if (target.kind === "close-search") {
+    closeSearch?.();
     return;
   }
   const nav = (
@@ -234,5 +297,8 @@ export function navigateUpMobile(
     window.history.back();
     return;
   }
-  navigate(target.path, { replace: true });
+  navigate(target.path, {
+    replace: true,
+    ...(target.preserveSearch && { preserveSearch: true }),
+  });
 }

@@ -4,12 +4,19 @@ import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import indexHtml from "../client/index.html";
 import {
+  normalizeExtensions,
+  normalizeSearchType,
+  parseByteSize,
+  parseDurationCutoffMs,
+} from "../shared/search";
+import {
   LOCAL_SERVER_ID,
   type ClientWsMessage,
   type SortBy,
   type SortDir,
   type TransferSource,
 } from "../shared/types";
+import { runAiSearch, type AiFetchFn } from "./ai";
 import { IoConfigStore } from "./config";
 import {
   archiveResponse,
@@ -221,6 +228,7 @@ export interface ServerOptions {
   maxRequestBodySize?: number;
   pageRoutes?: Record<string, AssetRoute>;
   remotes?: RemoteManagerOptions;
+  aiFetch?: AiFetchFn;
   onRestart?: () => void;
   restartDelayMs?: number;
 }
@@ -325,6 +333,32 @@ export function createIoServer(options: ServerOptions = {}) {
       return json(req, res);
     }
 
+    if (req.method === "GET" && path === "/api/searches") {
+      return json(req, await config.getSearches());
+    }
+
+    if (req.method === "POST" && path === "/api/searches") {
+      const body = await readJsonObject(req);
+      const kind = body.kind === "ai" ? "ai" : body.kind === "filter" ? "filter" : null;
+      if (!kind) throw new PathError(400, "Expected kind 'filter' or 'ai'");
+      const res = await config.saveSearch({
+        name: requireString(body, "name"),
+        kind,
+        query: requireString(body, "query"),
+        ...(kind === "filter" && body.regex === true && { regex: true }),
+      });
+      srv.publish("favorites", JSON.stringify({ type: "searchesChanged" }));
+      return json(req, res);
+    }
+
+    if (req.method === "DELETE" && path === "/api/searches") {
+      const queryId = url.searchParams.get("id")?.trim();
+      const id = queryId || requireString(await readJsonObject(req), "id");
+      const res = await config.deleteSearch(id);
+      srv.publish("favorites", JSON.stringify({ type: "searchesChanged" }));
+      return json(req, res);
+    }
+
     if (req.method === "GET" && path === "/api/columns") {
       const opts = parseListParams(url);
       return json(req, await resolveColumns(url.searchParams.get("path"), opts));
@@ -391,16 +425,62 @@ export function createIoServer(options: ServerOptions = {}) {
 
     if (req.method === "GET" && path === "/api/search") {
       const query = url.searchParams.get("q") ?? "";
+      const subpath = url.searchParams.get("subpath")?.trim() || undefined;
+      const type = normalizeSearchType(url.searchParams.get("type"));
+      const ext = normalizeExtensions(url.searchParams.get("ext") ?? undefined);
+      const newerRaw = url.searchParams.get("newer")?.trim() || undefined;
+      const olderRaw = url.searchParams.get("older")?.trim() || undefined;
+      if (newerRaw && parseDurationCutoffMs(newerRaw) === null) {
+        throw new PathError(400, `Invalid 'newer' duration/date: ${newerRaw}`);
+      }
+      if (olderRaw && parseDurationCutoffMs(olderRaw) === null) {
+        throw new PathError(400, `Invalid 'older' duration/date: ${olderRaw}`);
+      }
+      const parseSizeParam = (key: string): number | undefined => {
+        const raw = url.searchParams.get(key)?.trim();
+        if (!raw) return undefined;
+        const n = Number(raw);
+        const parsed = Number.isFinite(n) && n >= 0 ? Math.round(n) : parseByteSize(raw);
+        if (parsed === null) throw new PathError(400, `Invalid '${key}' size: ${raw}`);
+        return parsed;
+      };
+      const minSize = parseSizeParam("minSize");
+      const maxSize = parseSizeParam("maxSize");
+      const content = url.searchParams.get("content")?.trim() || undefined;
+      const sortRaw = url.searchParams.get("sort");
+      const dirRaw = url.searchParams.get("dir");
+      const sortBy: SortBy | undefined =
+        sortRaw === "name" || sortRaw === "mtime" || sortRaw === "size" ? sortRaw : undefined;
+      const sortDir: SortDir | undefined =
+        dirRaw === "asc" || dirRaw === "desc" ? dirRaw : undefined;
       const showHidden = url.searchParams.get("hidden") !== "0";
       const includeIgnored = url.searchParams.get("ignored") === "1";
+      const regex = url.searchParams.get("regex") === "1";
       srv.timeout(req, 0);
       return json(
         req,
-        await searchEntries(requirePathParam(url), query, {
-          showHidden,
-          includeIgnored,
-          signal: req.signal,
-        }),
+        await searchEntries(
+          requirePathParam(url),
+          {
+            ...(query && { q: query }),
+            ...(regex && { regex: true }),
+            ...(subpath && { subpath }),
+            ...(type && { type }),
+            ...(ext && { ext }),
+            ...(newerRaw && { newerThan: newerRaw }),
+            ...(olderRaw && { olderThan: olderRaw }),
+            ...(minSize !== undefined && { minSize }),
+            ...(maxSize !== undefined && { maxSize }),
+            ...(content && { content }),
+            ...(sortBy && { sortBy }),
+            ...(sortDir && { sortDir }),
+          },
+          {
+            showHidden,
+            includeIgnored,
+            signal: req.signal,
+          },
+        ),
       );
     }
 
@@ -528,6 +608,26 @@ export function createIoServer(options: ServerOptions = {}) {
       try {
         if (req.method === "GET" && path === "/api/servers") {
           return json(req, await remotes.listServers());
+        }
+
+        if (req.method === "POST" && path === "/api/ai/search") {
+          srv.timeout(req, 0);
+          const body = await readJsonObject(req);
+          const serverId =
+            typeof body.serverId === "string" && body.serverId.trim()
+              ? body.serverId.trim()
+              : LOCAL_SERVER_ID;
+          const dir = requireString(body, "dir");
+          const prompt = requireString(body, "prompt");
+          const showHidden = typeof body.hidden === "boolean" ? body.hidden : undefined;
+          const includeIgnored = typeof body.ignored === "boolean" ? body.ignored : undefined;
+          return json(
+            req,
+            await runAiSearch(
+              { serverId, dir, prompt, showHidden, includeIgnored },
+              { config, remotes, fetchFn: options.aiFetch, signal: req.signal },
+            ),
+          );
         }
 
         if (req.method === "POST" && path === "/api/transfer") {

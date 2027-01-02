@@ -17,56 +17,17 @@ import {
   Text,
   Truncate,
 } from "vui";
+import {
+  ARCHIVE_EXTS,
+  AUDIO_EXTS,
+  CODE_EXTS,
+  IMAGE_EXTS,
+  SHELL_EXTS,
+  VIDEO_EXTS,
+} from "../shared/search";
 import { fileExtension, isDirEntry, type FsEntry } from "../shared/types";
 
-const CODE_EXTS = new Set([
-  "ts",
-  "tsx",
-  "js",
-  "jsx",
-  "mjs",
-  "cjs",
-  "json",
-  "jsonc",
-  "css",
-  "scss",
-  "html",
-  "md",
-  "mdx",
-  "py",
-  "rs",
-  "go",
-  "java",
-  "c",
-  "cpp",
-  "h",
-  "hpp",
-  "rb",
-  "php",
-  "yaml",
-  "yml",
-  "toml",
-  "sql",
-  "xml",
-  "vue",
-  "svelte",
-]);
-
-const SHELL_EXTS = new Set(["sh", "bash", "zsh", "fish"]);
-export const IMAGE_EXTS = new Set([
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "svg",
-  "bmp",
-  "ico",
-  "avif",
-]);
-const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v"]);
-const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"]);
-export const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst"]);
+export { ARCHIVE_EXTS, IMAGE_EXTS };
 
 export type PreviewKind = "image" | "video" | "audio" | "pdf" | "markdown" | "text";
 

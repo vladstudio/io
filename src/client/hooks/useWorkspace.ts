@@ -13,7 +13,7 @@ import { createClipboxController, entryNameFromPath } from "../clipbox";
 import { createIoQueryClient } from "../query";
 import { getColumnFilter, getColumnVisibleEntries, resolveActiveColIdx } from "./columnFilters";
 import { postJson, triggerDownload, uploadWithProgress, type useActivities } from "./useActivities";
-import { createNavigationController } from "./useNavigation";
+import { createNavigationController, getSearchPrefixEnd, toUrlSearch } from "./useNavigation";
 import { createServerSession } from "./useServerSession";
 
 function itemCountLabel(count: number, singular: string, plural: string): string {
@@ -34,6 +34,10 @@ export function createWorkspaceController({
     queryClient,
     getWatchedDirs: () => nav.store.get().columns.map((c) => c.path),
     getActivePath: () => nav.store.get().activePath,
+    getSearch: () => {
+      const state = nav.store.get();
+      return toUrlSearch(state.search, state.columns, state.activePath);
+    },
     onReset: (prevServerId) => nav.resetForServerSwitch(prevServerId),
     onReady: (targetPath, opts) => nav.loadChain(targetPath, opts),
     onWsEvent: (ev) => {
@@ -288,8 +292,24 @@ export function useWorkspace({
     favorites,
     favoritesLoading,
     favoritesError,
+    searches,
+    aiConfigured,
+    aiModel,
   } = sessionState;
-  const { prefs, columns, focused, selection, inspectFolder, filters, loading } = navState;
+  const {
+    prefs,
+    columns,
+    focused,
+    selection,
+    inspectFolder,
+    filters,
+    loading,
+    search,
+    searchRootPath,
+    searchEntries,
+    searchFocusSeq,
+    searchRefreshSeq,
+  } = navState;
   const selectedPaths = selection.selectedPaths;
 
   const visibleEntriesByCol = useMemo(
@@ -310,8 +330,26 @@ export function useWorkspace({
     return col ? getColumnFilter(filters, col.path) : "";
   }, [activeContext.colIdx, columns, filters]);
 
+  const searchPrefixEnd = useMemo(
+    () => getSearchPrefixEnd(columns, searchRootPath),
+    [columns, searchRootPath],
+  );
+  const searchNextColumnPath =
+    searchPrefixEnd >= 0 ? columns[searchPrefixEnd + 1]?.path : undefined;
+
   const batchSelectedEntries = useMemo(() => {
     if (selectedPaths.length === 0) return [];
+    const inSuffixCol =
+      searchPrefixEnd >= 0 &&
+      activeContext.colIdx > searchPrefixEnd &&
+      focused?.path !== searchNextColumnPath;
+    if (searchRootPath && !inSuffixCol && searchEntries.length > 0) {
+      const byPath = new Map(searchEntries.map((e) => [e.path, e]));
+      const hits = selectedPaths
+        .map((p) => byPath.get(p))
+        .filter((e): e is FsEntry => e !== undefined);
+      if (hits.length === selectedPaths.length) return hits;
+    }
     if (selectedPaths.length === 1 && focused && selectedPaths[0] === focused.path) {
       if (
         activeContext.colIdx >= 0 &&
@@ -326,7 +364,17 @@ export function useWorkspace({
     if (colIdx === -1) return [];
     const set = new Set(selectedPaths);
     return (visibleEntriesByCol[colIdx] ?? []).filter((e) => set.has(e.path));
-  }, [activeContext.colIdx, columns, focused, selectedPaths, visibleEntriesByCol]);
+  }, [
+    activeContext.colIdx,
+    columns,
+    focused,
+    searchEntries,
+    searchNextColumnPath,
+    searchPrefixEnd,
+    searchRootPath,
+    selectedPaths,
+    visibleEntriesByCol,
+  ]);
 
   const favoritePaths = useMemo(() => new Set(favorites.map((f) => f.path)), [favorites]);
 
@@ -353,6 +401,11 @@ export function useWorkspace({
       filters,
       filter: activeFilter,
       loading,
+      search,
+      searchRootPath,
+      searchEntries,
+      searchFocusSeq,
+      searchRefreshSeq,
       actions: ctrl.nav.actions,
     },
     favorites: {
@@ -361,6 +414,12 @@ export function useWorkspace({
       error: favoritesError,
       paths: favoritePaths,
       actions: ctrl.session.favoriteActions,
+    },
+    searches: {
+      items: searches,
+      aiConfigured,
+      aiModel,
+      actions: ctrl.session.searchActions,
     },
     clipbox: {
       items: clipboxItems,

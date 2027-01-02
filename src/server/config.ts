@@ -8,12 +8,20 @@ import {
   type FavoritesResponse,
   type FsEntry,
   type IoConfig,
+  type SavedSearch,
+  type SearchesResponse,
 } from "../shared/types";
 import { normalizePath, PathError, statEntry } from "./fs";
 
 const DEFAULT_CONFIG: IoConfig = { favorites: [] };
 const DEFAULT_REMOTE_PORT = 10101;
 const SERVER_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+export interface LlmConfig {
+  url: string;
+  model: string;
+  apiKey: string;
+}
 
 export interface RemoteServerConfig {
   id: string;
@@ -303,6 +311,125 @@ export class IoConfigStore {
       }
       await this.writeRaw({ ...raw, favorites: merged });
       return { favorites: await resolveFavorites(merged, preStatted) };
+    });
+  }
+
+  private extractSavedSearches(raw: Record<string, unknown>): SavedSearch[] {
+    if (raw.searches === undefined) return [];
+    if (!Array.isArray(raw.searches)) {
+      throw new PathError(500, `Invalid 'searches' array in ${this.path}`);
+    }
+    const out: SavedSearch[] = [];
+    const seen = new Set<string>();
+    for (const item of raw.searches) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "";
+      const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "";
+      const query = typeof rec.query === "string" && rec.query.trim() ? rec.query.trim() : "";
+      const kind = rec.kind === "ai" ? "ai" : rec.kind === "filter" ? "filter" : null;
+      const regex = kind === "filter" && rec.regex === true;
+      if (!id || !name || !query || !kind || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, name, kind, query, ...(regex && { regex: true }) });
+    }
+    return out;
+  }
+
+  private extractLlmConfig(raw: Record<string, unknown>): LlmConfig | null {
+    const obj =
+      raw.llm && typeof raw.llm === "object" && !Array.isArray(raw.llm)
+        ? (raw.llm as Record<string, unknown>)
+        : null;
+    const rawUrl =
+      process.env.IO_LLM_URL?.trim() || (typeof obj?.url === "string" ? obj.url.trim() : "");
+    const model =
+      process.env.IO_LLM_MODEL?.trim() || (typeof obj?.model === "string" ? obj.model.trim() : "");
+    const rawKey = obj?.["api-key"] ?? obj?.apiKey;
+    const apiKey =
+      process.env.IO_LLM_API_KEY?.trim() || (typeof rawKey === "string" ? rawKey.trim() : "");
+    if (!rawUrl || !model || !apiKey) return null;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    } catch {
+      return null;
+    }
+    return { url: rawUrl.replace(/\/+$/, ""), model, apiKey };
+  }
+
+  async getLlmConfig(): Promise<LlmConfig | null> {
+    await this.writeQueue;
+    try {
+      return this.extractLlmConfig(await this.readRaw());
+    } catch {
+      return null;
+    }
+  }
+
+  private toSearchesResponse(
+    raw: Record<string, unknown>,
+    searches: SavedSearch[],
+  ): SearchesResponse {
+    const llm = this.extractLlmConfig(raw);
+    return {
+      searches,
+      aiConfigured: llm !== null,
+      ...(llm && { aiModel: llm.model }),
+    };
+  }
+
+  async getSearches(): Promise<SearchesResponse> {
+    await this.writeQueue;
+    const raw = await this.readRaw();
+    return this.toSearchesResponse(raw, this.extractSavedSearches(raw));
+  }
+
+  async saveSearch(input: {
+    name: string;
+    kind: "filter" | "ai";
+    query: string;
+    regex?: boolean;
+  }): Promise<SearchesResponse> {
+    const name = input.name.trim();
+    const query = input.query.trim();
+    const kind = input.kind === "ai" ? "ai" : "filter";
+    const regex = kind === "filter" && input.regex === true;
+    if (!name) throw new PathError(400, "Search name is required");
+    if (!query) throw new PathError(400, "Search query is required");
+
+    return this.enqueue(async () => {
+      const raw = await this.readRaw(true);
+      const existing = this.extractSavedSearches(raw);
+      const idx = existing.findIndex(
+        (s) => s.kind === kind && Boolean(s.regex) === regex && s.query === query,
+      );
+      let next: SavedSearch[];
+      if (idx >= 0) {
+        next = existing.map((s, i) => (i === idx ? { ...s, name } : s));
+      } else {
+        next = [
+          { id: crypto.randomUUID(), name, kind, query, ...(regex && { regex: true }) },
+          ...existing,
+        ];
+      }
+      await this.writeRaw({ ...raw, searches: next });
+      return this.toSearchesResponse(raw, next);
+    });
+  }
+
+  async deleteSearch(id: string): Promise<SearchesResponse> {
+    const targetId = id.trim();
+    if (!targetId) throw new PathError(400, "Missing search id");
+
+    return this.enqueue(async () => {
+      const raw = await this.readRaw(true);
+      const existing = this.extractSavedSearches(raw);
+      const next = existing.filter((s) => s.id !== targetId);
+      if (next.length !== existing.length) {
+        await this.writeRaw({ ...raw, searches: next });
+      }
+      return this.toSearchesResponse(raw, next);
     });
   }
 

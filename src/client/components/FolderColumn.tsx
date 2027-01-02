@@ -129,6 +129,7 @@ function EntryRow({
       ref={rowRef}
       data-io-entry=""
       data-io-focused={isFocused ? "" : undefined}
+      data-io-in-path={isInPath ? "" : undefined}
       tabIndex={isTabStop ? 0 : -1}
       kind={isFocused || isInPath ? "bordered" : "ghost"}
       isSelected={isRowSelected}
@@ -476,6 +477,7 @@ export const FolderColumn = ({
 
   const card = (
     <VCard
+      data-io-col={columnIndex}
       isHoverBoundary={!isMobile}
       kind={isMobile || isActive ? "default" : "muted"}
       w={isMobile ? "full" : 12}

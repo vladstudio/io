@@ -232,6 +232,71 @@ describe("store, url & navigation transitions", () => {
       writeUrlLocation("/home", "local", false);
       expect(new URL(href).searchParams.has("server")).toBe(false);
       expect(readUrlLocation()).toEqual({ serverId: "local", path: "/home" });
+
+      // Search state serialization & restoration
+      writeUrlLocation("/home/docs", "local", false, {
+        root: "/home/docs",
+        query: "*.ts",
+        kind: "filter",
+      });
+      expect(new URL(href).searchParams.get("search")).toBe("1");
+      expect(new URL(href).searchParams.get("q")).toBe("*.ts");
+      expect(readUrlLocation()).toEqual({
+        serverId: "local",
+        path: "/home/docs",
+        search: { root: "/home/docs", query: "*.ts", kind: "filter" },
+      });
+
+      writeUrlLocation("/home/docs/app.ts", "nas", false, {
+        root: "/home/docs",
+        open: "/home/docs",
+        query: "^app",
+        kind: "filter",
+        regex: true,
+        ignored: true,
+      });
+      expect(new URL(href).searchParams.get("search")).toBe("/home/docs");
+      expect(new URL(href).searchParams.get("open")).toBe("/home/docs");
+      expect(readUrlLocation()).toEqual({
+        serverId: "nas",
+        path: "/home/docs/app.ts",
+        search: {
+          root: "/home/docs",
+          open: "/home/docs",
+          query: "^app",
+          kind: "filter",
+          regex: true,
+          ignored: true,
+        },
+      });
+      expect(historyObj.state).toMatchObject({
+        ioPath: "/home/docs/app.ts",
+        ioServerId: "nas",
+        ioPrevPath: "/home/docs",
+        ioPrevServerId: "local",
+        ioPrevSearch: { root: "/home/docs", query: "*.ts", kind: "filter" },
+      });
+
+      // Redundant open === path is omitted cleanly
+      writeUrlLocation("/home/docs/sub", "nas", true, {
+        root: "/home/docs",
+        open: "/home/docs/sub",
+        query: "sub",
+        kind: "filter",
+      });
+      expect(new URL(href).searchParams.has("open")).toBe(false);
+      expect(readUrlLocation()).toEqual({
+        serverId: "nas",
+        path: "/home/docs/sub",
+        search: { root: "/home/docs", query: "sub", kind: "filter" },
+      });
+
+      // Clearing search removes search/open/q/regex/ai/ignored params cleanly
+      writeUrlLocation("/home/docs", "nas", false, null);
+      for (const k of ["search", "open", "q", "regex", "ai", "ignored"]) {
+        expect(new URL(href).searchParams.has(k)).toBe(false);
+      }
+      expect(readUrlLocation()).toEqual({ serverId: "nas", path: "/home/docs" });
     } finally {
       if (prevWindow === undefined) {
         delete (globalThis as { window?: unknown }).window;
@@ -1143,6 +1208,351 @@ describe("unified workspace controller", () => {
       await pending;
       expect(ctrl.session.store.get().serverId).toBe("local");
       expect(counts.hpColumns).toBe(colsAfter);
+    } finally {
+      unmount();
+      harness.cleanup();
+    }
+  });
+
+  test("manages Magic Folder search column lifecycle, multi-select, mutations, and vanished-parent cleanup", async () => {
+    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome%2Fdocs");
+    const docsDeepFile = makeEntry("/home/docs/sub/app.ts");
+    const docsDeepOther = makeEntry("/home/docs/other/util.ts");
+    let homeEntries = [makeEntry("/home/docs", { kind: "dir" }), makeEntry("/home/a.txt")];
+
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/servers") {
+        return Promise.resolve(
+          Response.json({
+            servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
+          }),
+        );
+      }
+      if (url.startsWith("/api/columns?")) {
+        return Promise.resolve(Response.json(columnsPayload("/home/docs")));
+      }
+      if (url.startsWith("/api/ls?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        if (path === "/home") return Promise.resolve(Response.json(makeDir("/home", homeEntries)));
+        return Promise.resolve(Response.json(makeDir(path, [])));
+      }
+      if (url === "/api/favorites") return Promise.resolve(Response.json({ favorites: [] }));
+      if (url === "/api/searches") {
+        return Promise.resolve(Response.json({ searches: [], aiConfigured: false }));
+      }
+      if (url.startsWith("/api/stat?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        return Promise.resolve(Response.json(makeEntry(path)));
+      }
+      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
+    }) as typeof fetch;
+
+    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
+    const unmount = ctrl.mount();
+    try {
+      await expect
+        .poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 })
+        .toBe("/home/docs");
+
+      // Open search on /home: hides /home's children column, places search after / with /home focused
+      ctrl.actions.openSearch("/home", { kind: "filter", query: "*.ts" });
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home");
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home"]);
+      expect(ctrl.nav.store.get().search?.query).toBe("*.ts");
+      expect(new URLSearchParams(harness.fakeWindow.location.search).get("search")).toBe("1");
+      expect(new URLSearchParams(harness.fakeWindow.location.search).get("q")).toBe("*.ts");
+
+      // Updating regex & ignored replaces URL in place
+      ctrl.actions.updateSearch({ query: "^app", regex: true, ignored: true });
+      expect(new URLSearchParams(harness.fakeWindow.location.search).get("regex")).toBe("1");
+      expect(new URLSearchParams(harness.fakeWindow.location.search).get("ignored")).toBe("1");
+
+      // Seed search results across subdirectories and select both
+      ctrl.actions.setSearchEntries([docsDeepFile, docsDeepOther]);
+      ctrl.actions.selectSearchEntry(docsDeepFile, "single");
+      ctrl.actions.selectSearchEntry(docsDeepOther, "range");
+      expect(ctrl.nav.store.get().focused?.path).toBe(docsDeepOther.path);
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
+        docsDeepFile.path,
+        docsDeepOther.path,
+      ]);
+      expect(new URLSearchParams(harness.fakeWindow.location.search).get("path")).toBe(
+        docsDeepOther.path,
+      );
+      expect(new URLSearchParams(harness.fakeWindow.location.search).get("search")).toBe("/home");
+
+      // Select all works across search entries
+      ctrl.actions.selectAll();
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
+        docsDeepFile.path,
+        docsDeepOther.path,
+      ]);
+
+      // Mutation inside search root keeps SearchColumn open and bumps refresh token
+      const seqBefore = ctrl.nav.store.get().searchRefreshSeq;
+      await ctrl.actions.applyMutation({
+        dirs: ["/home/docs/sub"],
+        selectPath: "/home/docs/sub/app-renamed.ts",
+        removedPaths: [docsDeepFile.path],
+      });
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(ctrl.nav.store.get().searchRefreshSeq).toBe(seqBefore + 1);
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs/sub/app-renamed.ts");
+
+      // Deleting the focused search result falls back focus to search root in parent panel
+      await ctrl.actions.applyMutation({
+        dirs: ["/home/docs/sub"],
+        removedPaths: ["/home/docs/sub/app-renamed.ts"],
+      });
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home");
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home"]);
+
+      // Close search restores /home column with /home focused and strips search URL params
+      ctrl.actions.closeSearch();
+      expect(ctrl.nav.store.get().searchRootPath).toBeNull();
+      expect(ctrl.nav.store.get().searchEntries).toEqual([]);
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home");
+      expect(new URLSearchParams(harness.fakeWindow.location.search).has("search")).toBe(false);
+      expect(new URLSearchParams(harness.fakeWindow.location.search).has("q")).toBe(false);
+
+      // Browser popstate back into search URL restores search session & selected result
+      harness.setHref(
+        "http://127.0.0.1:10101/?path=%2Fhome%2Fdocs%2Fother%2Futil.ts&search=%2Fhome&q=%5Eutil&regex=1",
+      );
+      harness.fakeWindow.dispatch("popstate");
+      await expect.poll(() => ctrl.nav.store.get().searchRootPath, { timeout: 1000 }).toBe("/home");
+      expect(ctrl.nav.store.get().search).toMatchObject({
+        rootPath: "/home",
+        query: "^util",
+        kind: "filter",
+        regex: true,
+        ignored: false,
+      });
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs/other/util.ts");
+
+      // Searching root "/" keeps "/" column since "/" has no parent panel
+      ctrl.actions.openSearch("/");
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/");
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
+
+      // Vanishing search root closes search cleanly and focuses neighbor in parent panel
+      ctrl.actions.openSearch("/home/docs");
+      await expect
+        .poll(() => ctrl.nav.store.get().searchRootPath, { timeout: 1000 })
+        .toBe("/home/docs");
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs");
+      homeEntries = [makeEntry("/home/a.txt")];
+      await ctrl.nav.refreshWatchedDir("/home");
+      expect(ctrl.nav.store.get().searchRootPath).toBeNull();
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/a.txt");
+      expect(new URLSearchParams(harness.fakeWindow.location.search).has("search")).toBe(false);
+    } finally {
+      unmount();
+      harness.cleanup();
+    }
+  });
+
+  test("restores search state directly from initial URL on page load", async () => {
+    const harness = setupControllerHarness(
+      "http://127.0.0.1:10101/?path=%2Fhome%2Fdocs&search=1&q=what+files&ai=1&ignored=1",
+    );
+    const colsRequested: string[] = [];
+
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/servers") {
+        return Promise.resolve(
+          Response.json({
+            servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
+          }),
+        );
+      }
+      if (url.startsWith("/api/columns?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        colsRequested.push(path);
+        return Promise.resolve(Response.json(columnsPayload(path)));
+      }
+      if (url === "/api/favorites") return Promise.resolve(Response.json({ favorites: [] }));
+      if (url === "/api/searches") {
+        return Promise.resolve(Response.json({ searches: [], aiConfigured: true }));
+      }
+      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
+    }) as typeof fetch;
+
+    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
+    const unmount = ctrl.mount();
+    try {
+      await expect
+        .poll(() => ctrl.nav.store.get().searchRootPath, { timeout: 1000 })
+        .toBe("/home/docs");
+      expect(colsRequested).toEqual(["/home/docs"]);
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home"]);
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs");
+      expect(ctrl.nav.store.get().search).toMatchObject({
+        rootPath: "/home/docs",
+        query: "what files",
+        kind: "ai",
+        regex: false,
+        ignored: true,
+      });
+      expect(ctrl.nav.store.get().search?.aiRunSeq).toBeGreaterThan(0);
+    } finally {
+      unmount();
+      harness.cleanup();
+    }
+  });
+
+  test("continues folder Miller-column navigation inside Magic Folder search and restores branch URLs", async () => {
+    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome");
+    const docsDir = makeEntry("/home/docs", { kind: "dir" });
+    const subDir = makeEntry("/home/docs/sub", { kind: "dir" });
+    const appFile = makeEntry("/home/docs/sub/app.ts");
+    const looseFile = makeEntry("/home/notes.md");
+
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/servers") {
+        return Promise.resolve(
+          Response.json({
+            servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
+          }),
+        );
+      }
+      if (url.startsWith("/api/columns?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        if (path === "/home/docs/sub/app.ts") {
+          return Promise.resolve(
+            Response.json({
+              activePath: path,
+              selected: appFile,
+              columns: [
+                makeDir("/", [makeEntry("/home", { kind: "dir" })]),
+                makeDir("/home", [docsDir, looseFile]),
+                makeDir("/home/docs", [subDir]),
+                makeDir("/home/docs/sub", [appFile]),
+              ],
+            } satisfies ColumnsResponse),
+          );
+        }
+        return Promise.resolve(Response.json(columnsPayload(path)));
+      }
+      if (url.startsWith("/api/ls?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        if (path === "/home/docs")
+          return Promise.resolve(Response.json(makeDir("/home/docs", [subDir])));
+        if (path === "/home/docs/sub") {
+          return Promise.resolve(Response.json(makeDir("/home/docs/sub", [appFile])));
+        }
+        if (path === "/home/docs/other") return Promise.resolve(Response.json(makeDir(path, [])));
+        return Promise.resolve(Response.json(makeDir(path, [])));
+      }
+      if (url === "/api/favorites") return Promise.resolve(Response.json({ favorites: [] }));
+      if (url === "/api/searches") {
+        return Promise.resolve(Response.json({ searches: [], aiConfigured: false }));
+      }
+      if (url.startsWith("/api/stat?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        if (path === docsDir.path) return Promise.resolve(Response.json(docsDir));
+        return Promise.resolve(Response.json(makeEntry(path)));
+      }
+      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
+    }) as typeof fetch;
+
+    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
+    const unmount = ctrl.mount();
+    try {
+      await expect.poll(() => ctrl.nav.store.get().activePath, { timeout: 1000 }).toBe("/home");
+
+      ctrl.actions.openSearch("/home", { kind: "filter", query: "docs" });
+      ctrl.actions.setSearchEntries([docsDir, looseFile]);
+
+      // Selecting a folder match in Search opens its column to the right without closing Search
+      ctrl.actions.selectSearchEntry(docsDir, "single");
+      await expect
+        .poll(() => ctrl.nav.store.get().columns.map((c) => c.path), { timeout: 1000 })
+        .toEqual(["/", "/home/docs"]);
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs");
+      expect(new URLSearchParams(harness.fakeWindow.location.search).get("path")).toBe(
+        "/home/docs",
+      );
+      expect(new URLSearchParams(harness.fakeWindow.location.search).get("search")).toBe("/home");
+      expect(new URLSearchParams(harness.fakeWindow.location.search).has("open")).toBe(false);
+
+      // Stepping into the suffix folder and drilling down preserves Search and encodes &open=
+      expect(ctrl.actions.stepIntoSearchFolder()).toBe("/home/docs/sub");
+      await expect
+        .poll(() => ctrl.nav.store.get().columns.map((c) => c.path), { timeout: 1000 })
+        .toEqual(["/", "/home/docs", "/home/docs/sub"]);
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+
+      await ctrl.actions.openEntry(appFile, 2, "single");
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual([
+        "/",
+        "/home/docs",
+        "/home/docs/sub",
+      ]);
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/docs/sub/app.ts");
+      expect(new URLSearchParams(harness.fakeWindow.location.search).get("open")).toBe(
+        "/home/docs",
+      );
+
+      // Moving left from [docs/sub] -> [docs] -> Search panel stays inside Search
+      expect(ctrl.actions.moveFocus("left")).toBe("/home/docs/sub");
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(ctrl.actions.moveFocus("left")).toBe("/home/docs");
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/", "/home/docs"]);
+
+      // Selecting a file in Search collapses suffix columns back to prefix + file preview
+      ctrl.actions.selectSearchEntry(looseFile, "single");
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/notes.md");
+      expect(new URLSearchParams(harness.fakeWindow.location.search).has("open")).toBe(false);
+
+      // Reload/popstate of deep suffix URL restores prefix + suffix branch + focused item
+      harness.setHref(
+        "http://127.0.0.1:10101/?path=%2Fhome%2Fdocs%2Fsub%2Fapp.ts&search=%2Fhome&open=%2Fhome%2Fdocs&q=docs",
+      );
+      harness.fakeWindow.dispatch("popstate");
+      await expect
+        .poll(() => ctrl.nav.store.get().focused?.path, { timeout: 1000 })
+        .toBe("/home/docs/sub/app.ts");
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual([
+        "/",
+        "/home/docs",
+        "/home/docs/sub",
+      ]);
+
+      // Refresh preserves Search + open suffix branch
+      ctrl.actions.refreshAll();
+      await expect.poll(() => ctrl.nav.store.get().loading, { timeout: 1000 }).toBe(false);
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual([
+        "/",
+        "/home/docs",
+        "/home/docs/sub",
+      ]);
+
+      // Deleting the opened search-branch folder prunes suffix columns cleanly
+      await ctrl.actions.applyMutation({
+        dirs: ["/home"],
+        removedPaths: ["/home/docs"],
+      });
+      expect(ctrl.nav.store.get().searchRootPath).toBe("/home");
+      expect(ctrl.nav.store.get().columns.map((c) => c.path)).toEqual(["/"]);
+
+      // Clicking a prefix column entry to the left of Search closes Search normally
+      await ctrl.actions.openEntry(makeEntry("/home", { kind: "dir" }), 0, "single");
+      expect(ctrl.nav.store.get().searchRootPath).toBeNull();
     } finally {
       unmount();
       harness.cleanup();

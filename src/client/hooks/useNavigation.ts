@@ -29,6 +29,7 @@ import {
   type ListQuery,
   type MutationResult,
   type SelectMode,
+  type UrlSearchState,
 } from "../store";
 import {
   getColumnFilter,
@@ -54,6 +55,61 @@ import {
 } from "./selection";
 import { ApiError } from "./useActivities";
 
+export interface SearchSession {
+  rootPath: string;
+  query: string;
+  kind: "filter" | "ai";
+  regex: boolean;
+  ignored: boolean;
+  aiRunSeq: number;
+}
+
+export type SearchSessionPatch = Partial<
+  Pick<SearchSession, "query" | "kind" | "regex" | "ignored">
+>;
+
+export function getSearchPrefixEnd(
+  columns: readonly (string | Pick<DirListing, "path">)[],
+  searchRootPath: string | null,
+): number {
+  if (!searchRootPath) return -1;
+  const parentColPath = searchRootPath === "/" ? "/" : parentDir(searchRootPath);
+  return columns.findIndex((c) => (typeof c === "string" ? c : c.path) === parentColPath);
+}
+
+export function toUrlSearch(
+  search: SearchSession | null,
+  columns?: readonly (string | Pick<DirListing, "path">)[],
+  activePath?: string,
+): UrlSearchState | null {
+  if (!search) return null;
+  const prefixEnd = columns ? getSearchPrefixEnd(columns, search.rootPath) : -1;
+  const next = prefixEnd >= 0 ? columns![prefixEnd + 1] : undefined;
+  const firstSuffix = typeof next === "string" ? next : next?.path;
+  const open = firstSuffix && firstSuffix !== activePath ? firstSuffix : undefined;
+  return {
+    root: search.rootPath,
+    ...(open && { open }),
+    query: search.query,
+    kind: search.kind,
+    ...(search.kind === "filter" && search.regex && { regex: true }),
+    ...(search.ignored && { ignored: true }),
+  };
+}
+
+function sameUrlSearch(a: UrlSearchState | null, b: UrlSearchState | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.root === b.root &&
+    a.open === b.open &&
+    a.query === b.query &&
+    a.kind === b.kind &&
+    Boolean(a.regex) === Boolean(b.regex) &&
+    Boolean(a.ignored) === Boolean(b.ignored)
+  );
+}
+
 export interface NavigationCursor {
   prefs: ListQuery;
   dirPaths: string[];
@@ -63,6 +119,10 @@ export interface NavigationCursor {
   inspectPath: string | null;
   filters: ColumnFilters;
   loading: boolean;
+  search: SearchSession | null;
+  searchEntries: FsEntry[];
+  searchFocusSeq: number;
+  searchRefreshSeq: number;
 }
 
 export interface NavigationState {
@@ -74,9 +134,23 @@ export interface NavigationState {
   inspectFolder: FsEntry | null;
   filters: ColumnFilters;
   loading: boolean;
+  search: SearchSession | null;
+  searchRootPath: string | null;
+  searchEntries: FsEntry[];
+  searchFocusSeq: number;
+  searchRefreshSeq: number;
 }
 
 export const DEFAULT_PREFS: ListQuery = { showHidden: true, sortBy: "name", sortDir: "asc" };
+
+export function searchRootFallback(
+  cursor: Pick<NavigationCursor, "search" | "dirPaths">,
+): string | null {
+  const rootPath = cursor.search?.rootPath;
+  return rootPath && rootPath !== "/" && cursor.dirPaths.includes(parentDir(rootPath))
+    ? rootPath
+    : null;
+}
 
 export function createInitialCursor(
   loading = false,
@@ -91,11 +165,16 @@ export function createInitialCursor(
     inspectPath: null,
     filters: {},
     loading,
+    search: null,
+    searchEntries: [],
+    searchFocusSeq: 0,
+    searchRefreshSeq: 0,
   };
 }
 
 export interface ReconcileDirOutcome {
   cursor: NavigationCursor;
+  searchLost: boolean;
   vanishedChildPath?: string;
   refreshInspectPath?: string;
   focusFallback?: { colIdx: number; entry: FsEntry | null };
@@ -121,6 +200,25 @@ export function reconcileWatchedDir(
   const vanishedChildPath = childVanished ? childPath : undefined;
 
   const nextDirPaths = childVanished ? cursor.dirPaths.slice(0, idx + 1) : cursor.dirPaths;
+  const searchRoot = cursor.search?.rootPath ?? null;
+  const searchRootEntry =
+    searchRoot && searchRoot !== "/" && parentDir(searchRoot) === changedDir
+      ? updated.entries.find((e) => e.path === searchRoot && isDirEntry(e))
+      : undefined;
+  const searchRootVanished = Boolean(
+    searchRoot &&
+    searchRoot !== "/" &&
+    parentDir(searchRoot) === changedDir &&
+    (!searchRootEntry || (!cursor.prefs.showHidden && searchRootEntry.isHidden)),
+  );
+  const searchLost = Boolean(
+    searchRoot &&
+    (searchRootVanished ||
+      (vanishedChildPath && isPathWithinRoot(searchRoot, vanishedChildPath)) ||
+      (searchRoot === changedDir && updated.error)),
+  );
+  const nextSearch = searchLost ? null : cursor.search;
+  const nextSearchEntries = searchLost ? [] : cursor.searchEntries;
   const nextFilters = pruneFiltersToColumns(cursor.filters, nextDirPaths);
   const visibleEntries = getColumnVisibleEntries(updated, nextFilters, cursor.prefs);
   const validInDir = new Set(visibleEntries.map((e) => e.path));
@@ -131,6 +229,9 @@ export function reconcileWatchedDir(
     focusedPath &&
     (focusedPath === vanishedChildPath || isPathWithinRoot(focusedPath, vanishedChildPath)),
   );
+  const focusInVanishedSearch = Boolean(
+    searchRootVanished && focusedPath && isPathWithinRoot(focusedPath, searchRoot!),
+  );
   const focusMissingInDir = Boolean(
     focusedPath &&
     focusedPath !== changedDir &&
@@ -138,23 +239,33 @@ export function reconcileWatchedDir(
     !validInDir.has(focusedPath),
   );
 
-  if (focusInVanishedChild || focusMissingInDir || (childVanished && !focusedPath)) {
+  if (
+    focusInVanishedChild ||
+    focusInVanishedSearch ||
+    focusMissingInDir ||
+    ((childVanished || searchRootVanished) && !focusedPath)
+  ) {
     const oldVisible = prevCol
       ? getColumnVisibleEntries(prevCol, cursor.filters, cursor.prefs)
       : [];
-    const lookupPath = focusInVanishedChild ? vanishedChildPath! : focusedPath;
+    const lookupPath = focusInVanishedChild
+      ? vanishedChildPath!
+      : focusInVanishedSearch || searchRootVanished
+        ? searchRoot!
+        : focusedPath;
     const oldIdx = lookupPath ? oldVisible.findIndex((e) => e.path === lookupPath) : 0;
     const fallback =
       visibleEntries[Math.min(Math.max(oldIdx, 0), visibleEntries.length - 1)] ?? null;
-    const selection = focusInVanishedChild
-      ? resetSelection(fallback?.path ?? null)
-      : (pruneSelectionForDir(
-          cursor.selection,
-          changedDir,
-          validInDir,
-          fallback?.path ?? null,
-          true,
-        ) ?? cursor.selection);
+    const selection =
+      focusInVanishedChild || focusInVanishedSearch
+        ? resetSelection(fallback?.path ?? null)
+        : (pruneSelectionForDir(
+            cursor.selection,
+            changedDir,
+            validInDir,
+            fallback?.path ?? null,
+            true,
+          ) ?? cursor.selection);
 
     return {
       cursor: {
@@ -166,7 +277,10 @@ export function reconcileWatchedDir(
         selection,
         inspectPath: null,
         loading: false,
+        search: nextSearch,
+        searchEntries: nextSearchEntries,
       },
+      searchLost,
       vanishedChildPath,
       focusFallback: { colIdx: idx, entry: fallback },
     };
@@ -193,7 +307,10 @@ export function reconcileWatchedDir(
       filters: nextFilters,
       inspectPath,
       selection: prunedSel ?? cursor.selection,
+      search: nextSearch,
+      searchEntries: nextSearchEntries,
     },
+    searchLost,
     vanishedChildPath,
     refreshInspectPath,
   };
@@ -221,6 +338,7 @@ function deriveSnapshot(
   const inspectFolder = cursor.inspectPath
     ? resolveCachedEntry(queryClient, serverId, cursor.inspectPath)
     : null;
+  const searchRootPath = cursor.search?.rootPath ?? null;
 
   if (
     prev &&
@@ -231,7 +349,11 @@ function deriveSnapshot(
     prev.selection === cursor.selection &&
     prev.inspectFolder === inspectFolder &&
     prev.filters === cursor.filters &&
-    prev.loading === cursor.loading
+    prev.loading === cursor.loading &&
+    prev.search === cursor.search &&
+    prev.searchEntries === cursor.searchEntries &&
+    prev.searchFocusSeq === cursor.searchFocusSeq &&
+    prev.searchRefreshSeq === cursor.searchRefreshSeq
   ) {
     return prev;
   }
@@ -245,6 +367,11 @@ function deriveSnapshot(
     inspectFolder,
     filters: cursor.filters,
     loading: cursor.loading,
+    search: cursor.search,
+    searchRootPath,
+    searchEntries: cursor.searchEntries,
+    searchFocusSeq: cursor.searchFocusSeq,
+    searchRefreshSeq: cursor.searchRefreshSeq,
   };
 }
 
@@ -268,6 +395,7 @@ export function createNavigationController(deps: {
   );
   let navSeq = 0;
   let inspectSeq = 0;
+  let aiRunSeq = 0;
   let pendingOpen: { serverId: string; dirPath: string } | null = null;
   let pendingInspect: { serverId: string; path: string } | null = null;
 
@@ -285,8 +413,15 @@ export function createNavigationController(deps: {
     if (history !== "none" && cursor.activePath) {
       const serverId = deps.getServerId();
       deps.rememberPath(serverId, cursor.activePath);
-      if (forceUrl || history === "replace" || prev.activePath !== cursor.activePath) {
-        writeUrlLocation(cursor.activePath, serverId, history === "replace");
+      const prevUrlSearch = toUrlSearch(prev.search, prev.dirPaths, prev.activePath);
+      const nextUrlSearch = toUrlSearch(cursor.search, cursor.dirPaths, cursor.activePath);
+      if (
+        forceUrl ||
+        history === "replace" ||
+        prev.activePath !== cursor.activePath ||
+        !sameUrlSearch(prevUrlSearch, nextUrlSearch)
+      ) {
+        writeUrlLocation(cursor.activePath, serverId, history === "replace", nextUrlSearch);
       }
     }
   };
@@ -368,11 +503,14 @@ export function createNavigationController(deps: {
       selection?: SelectionState;
       filters?: ColumnFilters;
       baseDirPaths?: string[];
+      preserveSearch?: boolean;
     },
   ): Promise<void> => {
     const serverId = deps.getServerId();
     const baseDirPaths = opts?.baseDirPaths ?? cursor.dirPaths;
     const baseFilters = opts?.filters ?? cursor.filters;
+    const curPrefixEnd = getSearchPrefixEnd(baseDirPaths, cursor.search?.rootPath ?? null);
+    const keepSearch = opts?.preserveSearch ?? (curPrefixEnd >= 0 && columnIndex > curPrefixEnd);
     abortNavigation(serverId);
     if (entry && !resolveCachedEntry(queryClient, serverId, entry.path)) {
       seedCachedEntry(queryClient, serverId, entry);
@@ -394,6 +532,8 @@ export function createNavigationController(deps: {
           selection: opts?.selection ?? c.selection,
           inspectPath: null,
           loading,
+          search: keepSearch ? c.search : null,
+          searchEntries: keepSearch ? c.searchEntries : [],
         }),
         history,
         forceUrl,
@@ -427,7 +567,13 @@ export function createNavigationController(deps: {
 
   const loadChain = async (
     targetPath: string | null,
-    options?: { replaceUrl?: boolean; clearFilter?: boolean; revealSelected?: boolean },
+    options?: {
+      replaceUrl?: boolean;
+      clearFilter?: boolean;
+      revealSelected?: boolean;
+      search?: UrlSearchState | null;
+      refreshSearch?: boolean;
+    },
   ): Promise<boolean> => {
     const serverId = deps.getServerId();
     abortAll(serverId);
@@ -435,7 +581,27 @@ export function createNavigationController(deps: {
     if (!cursor.loading) commitCursor((c) => ({ ...c, loading: true }));
 
     try {
-      const res = await fetchFresh(queryClient, columnsQuery(serverId, targetPath));
+      const urlSearch = options?.search ?? null;
+      const searchRoot = urlSearch?.root ?? null;
+      const wantsResult = Boolean(
+        searchRoot &&
+        targetPath &&
+        targetPath !== searchRoot &&
+        isPathWithinRoot(targetPath, searchRoot),
+      );
+      const wantsBranchChain = Boolean(
+        urlSearch?.open &&
+        wantsResult &&
+        isPathWithinRoot(urlSearch.open, searchRoot!) &&
+        isPathWithinRoot(targetPath!, urlSearch.open),
+      );
+      const chainTarget = wantsBranchChain ? targetPath : (searchRoot ?? targetPath);
+      const [res, statEntry] = await Promise.all([
+        fetchFresh(queryClient, columnsQuery(serverId, chainTarget)),
+        wantsResult && !wantsBranchChain
+          ? fetchFresh(queryClient, statQuery(serverId, targetPath!)).catch(() => null)
+          : Promise.resolve(null),
+      ]);
       if (seq !== navSeq || deps.getServerId() !== serverId) return false;
 
       seedColumns(queryClient, serverId, res);
@@ -456,6 +622,107 @@ export function createNavigationController(deps: {
       for (let i = 0; i < res.columns.length - 1; i += 1) {
         clearBlockingFilter(res.columns[i], res.columns[i + 1]!.path);
       }
+
+      if (urlSearch && searchRoot) {
+        const parentColPath = searchRoot === "/" ? "/" : parentDir(searchRoot);
+        const parentIdx = dirPaths.indexOf(parentColPath);
+        const parentCol = parentIdx >= 0 ? res.columns[parentIdx] : undefined;
+        const searchRootEntry =
+          searchRoot === "/"
+            ? null
+            : (parentCol?.entries.find((e) => e.path === searchRoot && isDirEntry(e)) ??
+              (res.selected?.path === searchRoot && isDirEntry(res.selected)
+                ? res.selected
+                : undefined));
+        const searchValid =
+          searchRoot === "/"
+            ? parentIdx >= 0
+            : Boolean(
+                parentCol &&
+                searchRootEntry &&
+                (cursor.prefs.showHidden || !isHiddenPath(searchRoot)),
+              );
+
+        if (searchValid) {
+          const prefixCols = dirPaths.slice(0, parentIdx + 1);
+          if (searchRoot !== "/" && parentCol) clearBlockingFilter(parentCol, searchRoot);
+          const resultEntry = wantsBranchChain ? res.selected : statEntry;
+          const validResult =
+            resultEntry && (cursor.prefs.showHidden || !isHiddenPath(resultEntry.path))
+              ? resultEntry
+              : null;
+          if (validResult) seedCachedEntry(queryClient, serverId, validResult);
+
+          let searchDirPaths = prefixCols;
+          let focusedPath = validResult ? validResult.path : searchRoot === "/" ? null : searchRoot;
+          let activePath = validResult ? validResult.path : searchRoot;
+
+          if (wantsBranchChain) {
+            const branchIdx = dirPaths.indexOf(urlSearch.open!);
+            const branchOk =
+              branchIdx > parentIdx && (cursor.prefs.showHidden || !isHiddenPath(urlSearch.open!));
+            if (branchOk) {
+              const branchCols = dirPaths.slice(branchIdx);
+              searchDirPaths = [...prefixCols, ...branchCols];
+              if (validResult) {
+                clearBlockingFilter(res.columns[res.columns.length - 1], validResult.path);
+              } else {
+                const leafPath = branchCols[branchCols.length - 1]!;
+                focusedPath = null;
+                activePath = leafPath;
+              }
+            }
+          } else if (validResult && isDirEntry(validResult)) {
+            const branchCol = await fetchFresh(
+              queryClient,
+              dirQuery(serverId, validResult.path),
+            ).catch(() => null);
+            if (seq !== navSeq || deps.getServerId() !== serverId) return false;
+            if (branchCol) {
+              searchDirPaths = [...prefixCols, branchCol.path];
+            }
+          }
+
+          filters = pruneFiltersToColumns(filters, searchDirPaths);
+          const sameSearchRoot = cursor.search?.rootPath === searchRoot;
+          const nextKind = urlSearch.kind;
+          const nextAiRunSeq =
+            nextKind === "ai" && urlSearch.query.trim()
+              ? ++aiRunSeq
+              : (cursor.search?.aiRunSeq ?? 0);
+
+          commitCursor(
+            (c) => ({
+              ...c,
+              dirPaths: searchDirPaths,
+              focusedPath,
+              activePath,
+              selection: resetSelection(focusedPath),
+              inspectPath: null,
+              filters,
+              loading: false,
+              search: {
+                rootPath: searchRoot,
+                query: urlSearch.query,
+                kind: nextKind,
+                regex: nextKind === "filter" && Boolean(urlSearch.regex),
+                ignored: Boolean(urlSearch.ignored),
+                aiRunSeq: nextAiRunSeq,
+              },
+              searchEntries: sameSearchRoot ? c.searchEntries : [],
+              searchFocusSeq: wantsResult ? c.searchFocusSeq : c.searchFocusSeq + 1,
+              searchRefreshSeq:
+                options?.refreshSearch && sameSearchRoot
+                  ? c.searchRefreshSeq + 1
+                  : c.searchRefreshSeq,
+            }),
+            options?.replaceUrl ? "replace" : "push",
+            true,
+          );
+          return true;
+        }
+      }
+
       if (options?.revealSelected && res.selected) {
         clearBlockingFilter(
           res.columns[resolveActiveColIdx(res.columns, res.selected.path)],
@@ -487,6 +754,8 @@ export function createNavigationController(deps: {
           inspectPath: keepInspect ? c.inspectPath : null,
           filters,
           loading: false,
+          search: null,
+          searchEntries: [],
         }),
         options?.replaceUrl ? "replace" : "push",
         true,
@@ -528,6 +797,17 @@ export function createNavigationController(deps: {
     if (affectedDir) {
       const idx = cursor.dirPaths.indexOf(affectedDir);
       const dirPaths = idx >= 0 ? cursor.dirPaths.slice(0, idx + 1) : cursor.dirPaths;
+      const curRoot = cursor.search?.rootPath;
+      const searchCollapsed = Boolean(
+        curRoot &&
+        curRoot !== "/" &&
+        (!dirPaths.includes(parentDir(curRoot)) || isHiddenPath(curRoot)),
+      );
+      const keptSearch = !searchCollapsed ? cursor.search : null;
+      const fallbackFocus =
+        keptSearch && dirPaths.length <= getSearchPrefixEnd(dirPaths, keptSearch.rootPath) + 1
+          ? searchRootFallback({ search: keptSearch, dirPaths })
+          : null;
       abortNavigation();
       commitCursor(
         (c) => ({
@@ -535,27 +815,53 @@ export function createNavigationController(deps: {
           prefs: next,
           dirPaths,
           filters: pruneFiltersToColumns(c.filters, dirPaths),
-          focusedPath: null,
-          activePath: affectedDir,
-          selection: resetSelection(null),
+          focusedPath: fallbackFocus,
+          activePath: fallbackFocus ? keptSearch!.rootPath : affectedDir,
+          selection: resetSelection(fallbackFocus),
           inspectPath: null,
           loading: false,
+          ...(searchCollapsed && {
+            search: null,
+            searchEntries: [],
+          }),
         }),
         "replace",
       );
       return;
     }
 
-    commitCursor((c) => ({
-      ...c,
-      prefs: next,
-      inspectPath: c.inspectPath && isHiddenPath(c.inspectPath) ? null : c.inspectPath,
-      selection: reconcileSelectionToColumns(
-        c.selection,
-        cur.columns,
-        cur.columns.map((col) => getColumnVisibleEntries(col, c.filters, next)),
-      ),
-    }));
+    commitCursor((c) => {
+      if (c.search) {
+        const searchFallback = searchRootFallback(c);
+        const focusHidden = Boolean(
+          c.focusedPath &&
+          isPathWithinRoot(c.focusedPath, c.search.rootPath) &&
+          isHiddenPath(c.focusedPath),
+        );
+        const keptSel = c.selection.selectedPaths.filter((p) => !isHiddenPath(p));
+        const nextFocus = focusHidden ? searchFallback : c.focusedPath;
+        const selection =
+          keptSel.length > 0 && !focusHidden ? c.selection : resetSelection(nextFocus);
+        return {
+          ...c,
+          prefs: next,
+          focusedPath: nextFocus,
+          ...(focusHidden && { activePath: c.search.rootPath }),
+          selection,
+          inspectPath: c.inspectPath && isHiddenPath(c.inspectPath) ? null : c.inspectPath,
+        };
+      }
+      return {
+        ...c,
+        prefs: next,
+        inspectPath: c.inspectPath && isHiddenPath(c.inspectPath) ? null : c.inspectPath,
+        selection: reconcileSelectionToColumns(
+          c.selection,
+          cur.columns,
+          cur.columns.map((col) => getColumnVisibleEntries(col, c.filters, next)),
+        ),
+      };
+    }, "replace");
   };
 
   const setShowHidden = (updater: SetStateAction<boolean>) => {
@@ -731,6 +1037,27 @@ export function createNavigationController(deps: {
       return target.path;
     }
 
+    const prefixEnd = cur.search ? getSearchPrefixEnd(cursor.dirPaths, cur.search.rootPath) : -1;
+    if (direction === "left" && prefixEnd >= 0 && colIdx === prefixEnd + 1) {
+      const suffixCol = cur.columns[colIdx]!;
+      const serverId = deps.getServerId();
+      const target: FsEntry = resolveCachedEntry(queryClient, serverId, suffixCol.path) ??
+        cur.searchEntries.find((e) => e.path === suffixCol.path) ?? {
+          name: suffixCol.name,
+          path: suffixCol.path,
+          kind: "dir",
+          size: 0,
+          mtimeMs: 0,
+          mode: 0o755,
+          isHidden: suffixCol.name.startsWith("."),
+        };
+      void focusEntryInColumn(target, prefixEnd, {
+        selection: resetSelection(target.path),
+        preserveSearch: true,
+      });
+      return target.path;
+    }
+
     const targetColIdx = direction === "right" ? colIdx + 1 : colIdx - 1;
     const targetCol = cur.columns[targetColIdx];
     if (!targetCol) return null;
@@ -752,6 +1079,28 @@ export function createNavigationController(deps: {
       return null;
     }
     if (target.path === focusedPath) return null;
+    void focusEntryInColumn(target, targetColIdx, { selection: resetSelection(target.path) });
+    return target.path;
+  };
+
+  const stepIntoSearchFolder = (): string | null => {
+    const cur = store.get();
+    const prefixEnd = getSearchPrefixEnd(cur.columns, cur.searchRootPath);
+    if (prefixEnd < 0) return null;
+    const targetColIdx = prefixEnd + 1;
+    const targetCol = cur.columns[targetColIdx];
+    if (!targetCol) return null;
+    const target = visibleEntries(targetCol, cur)[0] ?? null;
+    if (!target) {
+      if (targetCol.entries.length > 0) {
+        void focusEntryInColumn(null, targetColIdx, {
+          replaceUrl: true,
+          colPath: targetCol.path,
+          selection: resetSelection(null),
+        });
+      }
+      return null;
+    }
     void focusEntryInColumn(target, targetColIdx, { selection: resetSelection(target.path) });
     return target.path;
   };
@@ -810,6 +1159,12 @@ export function createNavigationController(deps: {
 
   const selectAll = (colPath?: string) => {
     const cur = store.get();
+    if (!colPath && cur.search && cur.searchEntries.length > 0) {
+      const paths = cur.searchEntries.map((e) => e.path);
+      const selection = selectAllPaths(cur.selection, paths, cursor.focusedPath);
+      if (selection !== cur.selection) commitCursor((c) => ({ ...c, selection }));
+      return;
+    }
     const col = colPath
       ? cur.columns.find((c) => c.path === colPath)
       : cur.columns[activeColIdx(cur)];
@@ -819,6 +1174,207 @@ export function createNavigationController(deps: {
     if (paths.length === 0) return;
     const selection = selectAllPaths(cur.selection, paths, cursor.focusedPath);
     if (selection !== cur.selection) commitCursor((c) => ({ ...c, selection }));
+  };
+
+  const openSearch = (
+    dirPath: string,
+    preset?: { kind: "filter" | "ai"; query: string; regex?: boolean },
+  ) => {
+    const serverId = deps.getServerId();
+    const parentColPath = dirPath === "/" ? "/" : parentDir(dirPath);
+    const parentIdx = cursor.dirPaths.indexOf(parentColPath);
+    const curPrefixEnd = getSearchPrefixEnd(cursor.dirPaths, cursor.search?.rootPath ?? null);
+    const sameRoot = cursor.search?.rootPath === dirPath;
+    if (parentIdx >= 0 && (sameRoot || curPrefixEnd < 0 || parentIdx <= curPrefixEnd)) {
+      abortNavigation(serverId);
+      const dirPaths = cursor.dirPaths.slice(0, parentIdx + 1);
+      let filters = pruneFiltersToColumns(cursor.filters, dirPaths);
+      const parentCol = queryClient.getQueryData<DirListing>(queryKeys.ls(serverId, parentColPath));
+      if (
+        dirPath !== "/" &&
+        parentCol &&
+        getColumnFilter(filters, parentColPath) &&
+        !visibleEntries(parentCol, store.get(), filters).some((e) => e.path === dirPath)
+      ) {
+        filters = setColumnFilter(filters, parentColPath, "");
+      }
+      const hasResultFocus =
+        sameRoot &&
+        !preset &&
+        cursor.focusedPath !== null &&
+        cursor.focusedPath !== dirPath &&
+        isPathWithinRoot(cursor.focusedPath, dirPath);
+      const defaultFocused = dirPath === "/" ? null : dirPath;
+      const nextKind = preset ? preset.kind : sameRoot ? cursor.search!.kind : "filter";
+      const nextAiRunSeq =
+        preset?.kind === "ai" ? ++aiRunSeq : sameRoot ? cursor.search!.aiRunSeq : 0;
+      const nextSearch: SearchSession = {
+        rootPath: dirPath,
+        query: preset ? preset.query : sameRoot ? cursor.search!.query : "",
+        kind: nextKind,
+        regex: preset
+          ? nextKind === "filter" && Boolean(preset.regex)
+          : sameRoot && nextKind === "filter"
+            ? cursor.search!.regex
+            : false,
+        ignored: sameRoot ? cursor.search!.ignored : false,
+        aiRunSeq: nextAiRunSeq,
+      };
+      const historyMode: HistoryMode = !sameRoot || preset ? "push" : "none";
+      commitCursor(
+        (c) => ({
+          ...c,
+          dirPaths,
+          filters,
+          search: nextSearch,
+          ...(hasResultFocus
+            ? {}
+            : {
+                focusedPath: defaultFocused,
+                activePath: dirPath,
+                selection: resetSelection(defaultFocused),
+                ...(sameRoot && !preset ? {} : { searchEntries: [] }),
+              }),
+          inspectPath: null,
+          searchFocusSeq: c.searchFocusSeq + 1,
+          loading: false,
+        }),
+        historyMode,
+        historyMode === "push",
+      );
+      return;
+    }
+    void loadChain(parentColPath, { clearFilter: false, replaceUrl: true }).then((ok) => {
+      if (ok && deps.getServerId() === serverId && cursor.dirPaths.includes(parentColPath)) {
+        openSearch(dirPath, preset);
+      }
+    });
+  };
+
+  const updateSearch = (
+    patch: SearchSessionPatch,
+    opts?: { replaceUrl?: boolean; clearSelection?: boolean },
+  ) => {
+    if (!cursor.search) return;
+    const history: HistoryMode = opts?.replaceUrl === false ? "push" : "replace";
+    commitCursor((c) => {
+      if (!c.search) return c;
+      const kind = patch.kind ?? c.search.kind;
+      const nextSearch: SearchSession = {
+        ...c.search,
+        ...patch,
+        kind,
+        regex: kind === "ai" ? false : (patch.regex ?? c.search.regex),
+      };
+      const fallback = opts?.clearSelection ? searchRootFallback(c) : undefined;
+      const prefixEnd = opts?.clearSelection
+        ? getSearchPrefixEnd(c.dirPaths, c.search.rootPath)
+        : -1;
+      const dirPaths = prefixEnd >= 0 ? c.dirPaths.slice(0, prefixEnd + 1) : c.dirPaths;
+      return {
+        ...c,
+        search: nextSearch,
+        ...(opts?.clearSelection && {
+          dirPaths,
+          filters: pruneFiltersToColumns(c.filters, dirPaths),
+          focusedPath: fallback ?? null,
+          activePath: c.search.rootPath,
+          selection: resetSelection(fallback ?? null),
+          inspectPath: null,
+        }),
+      };
+    }, history);
+  };
+
+  const closeSearch = () => {
+    const rootPath = cursor.search?.rootPath;
+    if (!rootPath) return;
+    const serverId = deps.getServerId();
+    const parentPath = parentDir(rootPath);
+    const parentIdx = rootPath === "/" ? -1 : cursor.dirPaths.indexOf(parentPath);
+    const rootEntry = rootPath === "/" ? null : resolveCachedEntry(queryClient, serverId, rootPath);
+    if (parentIdx >= 0 && rootEntry && isDirEntry(rootEntry)) {
+      void focusEntryInColumn(rootEntry, parentIdx, {
+        colPath: parentPath,
+        selection: resetSelection(rootPath),
+      });
+      return;
+    }
+    commitCursor(
+      (c) => ({
+        ...c,
+        search: null,
+        searchEntries: [],
+        focusedPath: null,
+        activePath: rootPath === "/" ? "/" : parentPath,
+        selection: resetSelection(null),
+        inspectPath: null,
+      }),
+      "push",
+      true,
+    );
+  };
+
+  const setSearchEntries = (entries: FsEntry[]) => {
+    const serverId = deps.getServerId();
+    for (const entry of entries) {
+      if (!resolveCachedEntry(queryClient, serverId, entry.path)) {
+        seedCachedEntry(queryClient, serverId, entry);
+      }
+    }
+    commitCursor((c) => {
+      if (c.searchEntries === entries) return c;
+      return { ...c, searchEntries: entries };
+    });
+  };
+
+  const selectSearchEntry = (entry: FsEntry, mode: SelectMode = "single") => {
+    const searchRoot = cursor.search?.rootPath ?? null;
+    if (!searchRoot) return;
+    const serverId = deps.getServerId();
+    if (!resolveCachedEntry(queryClient, serverId, entry.path)) {
+      seedCachedEntry(queryClient, serverId, entry);
+    }
+    const paths = cursor.searchEntries.map((e) => e.path);
+    const curSel = cursor.selection;
+    const focusedPath = cursor.focusedPath;
+    let selection: SelectionState;
+    if (mode === "toggle" && paths.includes(entry.path)) {
+      selection = toggleSelectionPath(curSel, entry.path, paths);
+    } else if (mode === "range" && paths.includes(entry.path)) {
+      selection = rangeSelectToPath(curSel, entry.path, paths, focusedPath);
+    } else {
+      selection = resetSelection(entry.path);
+    }
+    const prefixEnd = getSearchPrefixEnd(cursor.dirPaths, searchRoot);
+    if (prefixEnd < 0) return;
+    const baseDirPaths =
+      cursor.dirPaths[prefixEnd + 1] === entry.path
+        ? cursor.dirPaths
+        : cursor.dirPaths.slice(0, prefixEnd + 1);
+    void focusEntryInColumn(entry, prefixEnd, {
+      replaceUrl: mode !== "single",
+      selection,
+      baseDirPaths,
+      preserveSearch: true,
+    });
+  };
+
+  const clearSearchSelection = () => {
+    commitCursor((c) => {
+      const fallback = searchRootFallback(c);
+      const prefixEnd = getSearchPrefixEnd(c.dirPaths, c.search?.rootPath ?? null);
+      const dirPaths = prefixEnd >= 0 ? c.dirPaths.slice(0, prefixEnd + 1) : c.dirPaths;
+      return {
+        ...c,
+        dirPaths,
+        filters: pruneFiltersToColumns(c.filters, dirPaths),
+        focusedPath: fallback,
+        activePath: c.search?.rootPath ?? c.activePath,
+        selection: resetSelection(fallback),
+        inspectPath: null,
+      };
+    }, "replace");
   };
 
   const setInspectFolder = (next: FsEntry | null) => {
@@ -878,7 +1434,7 @@ export function createNavigationController(deps: {
           baseDirPaths: dirPaths,
         });
       } else {
-        commitCursor(() => outcome.cursor);
+        commitCursor(() => outcome.cursor, outcome.searchLost ? "replace" : "none");
       }
 
       if (outcome.refreshInspectPath) {
@@ -911,6 +1467,69 @@ export function createNavigationController(deps: {
     if (deps.getSessionSignal().aborted || deps.getServerId() !== targetServerId) {
       for (const d of uniqueDirs) {
         queryClient.removeQueries({ queryKey: queryKeys.ls(targetServerId, d), exact: true });
+      }
+      return;
+    }
+
+    if (cursor.search) {
+      const searchRoot = cursor.search.rootPath;
+      if (removedPaths?.some((p) => isPathWithinRoot(searchRoot, p))) {
+        await loadChain(selectPath ?? parentDir(searchRoot), {
+          replaceUrl: true,
+          revealSelected: Boolean(selectPath),
+        });
+        return;
+      }
+      const nextEntries = cursor.searchEntries.filter(
+        (e) => !removedPaths?.some((p) => isPathWithinRoot(e.path, p)),
+      );
+      const nextFocus =
+        selectPath && isPathWithinRoot(selectPath, searchRoot)
+          ? selectPath
+          : cursor.focusedPath &&
+              !removedPaths?.some((p) => isPathWithinRoot(cursor.focusedPath!, p))
+            ? cursor.focusedPath
+            : searchRootFallback(cursor);
+      const openDirs = uniqueDirs.filter((d) => cursor.dirPaths.includes(d));
+      await Promise.all(openDirs.map((d) => refreshWatchedDir(d)));
+      if (
+        selectPath &&
+        isPathWithinRoot(selectPath, searchRoot) &&
+        !resolveCachedEntry(queryClient, targetServerId, selectPath)
+      ) {
+        await fetchFresh(queryClient, statQuery(targetServerId, selectPath)).catch(() => {});
+      }
+      if (deps.getServerId() === targetServerId && cursor.search?.rootPath === searchRoot) {
+        const prefixEnd = getSearchPrefixEnd(cursor.dirPaths, searchRoot);
+        const removedSuffixIdx =
+          prefixEnd >= 0
+            ? cursor.dirPaths.findIndex(
+                (p, i) => i > prefixEnd && removedPaths?.some((rp) => isPathWithinRoot(p, rp)),
+              )
+            : -1;
+        commitCursor((c) => {
+          const dirPaths =
+            removedSuffixIdx >= 0 ? c.dirPaths.slice(0, removedSuffixIdx) : c.dirPaths;
+          return {
+            ...c,
+            dirPaths,
+            filters: removedSuffixIdx >= 0 ? pruneFiltersToColumns(c.filters, dirPaths) : c.filters,
+            searchEntries: nextEntries,
+            focusedPath: nextFocus,
+            activePath: nextFocus ?? searchRoot,
+            selection:
+              selectPath && isPathWithinRoot(selectPath, searchRoot)
+                ? resetSelection(selectPath)
+                : nextFocus && c.selection.selectedPaths.includes(nextFocus)
+                  ? c.selection
+                  : resetSelection(nextFocus),
+            inspectPath:
+              c.inspectPath && removedPaths?.some((p) => isPathWithinRoot(c.inspectPath!, p))
+                ? null
+                : c.inspectPath,
+            searchRefreshSeq: c.searchRefreshSeq + 1,
+          };
+        }, "replace");
       }
       return;
     }
@@ -969,8 +1588,15 @@ export function createNavigationController(deps: {
       toggleSelectPathInColumn,
       setSelection,
       selectAll,
-      navigateTo: (targetPath: string, opts?: { replace?: boolean }) =>
-        loadChain(targetPath, { clearFilter: true, replaceUrl: opts?.replace }),
+      navigateTo: (targetPath: string, opts?: { replace?: boolean; preserveSearch?: boolean }) =>
+        loadChain(targetPath, {
+          clearFilter: true,
+          replaceUrl: opts?.replace,
+          ...(opts?.preserveSearch &&
+            cursor.search && {
+              search: toUrlSearch(cursor.search, cursor.dirPaths, targetPath),
+            }),
+        }),
       refreshAll: () => {
         const serverId = deps.getServerId();
         queryClient.removeQueries({
@@ -979,10 +1605,23 @@ export function createNavigationController(deps: {
             sid === serverId &&
             (kind === "ls" || kind === "stat" || kind === "text"),
         });
-        if (cursor.activePath) void loadChain(cursor.activePath, { replaceUrl: true });
+        if (cursor.activePath) {
+          void loadChain(cursor.activePath, {
+            replaceUrl: true,
+            search: toUrlSearch(cursor.search, cursor.dirPaths, cursor.activePath),
+            refreshSearch: Boolean(cursor.search),
+          });
+        }
       },
       updateEntry,
       applyMutation,
+      openSearch,
+      updateSearch,
+      closeSearch,
+      setSearchEntries,
+      selectSearchEntry,
+      stepIntoSearchFolder,
+      clearSearchSelection,
     },
   };
 }

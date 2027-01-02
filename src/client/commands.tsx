@@ -10,6 +10,7 @@ import {
 import {
   IconArchiveExport,
   IconArrowRight,
+  IconBookmark,
   IconBox,
   IconBoxMinus,
   IconBoxPlus,
@@ -41,6 +42,7 @@ import {
   IconSortArrows,
   IconSortDateDescending,
   IconSortNumDescending,
+  IconSparkle,
   IconStar,
   IconStarMinus,
   IconStarPlus,
@@ -63,6 +65,7 @@ import {
   type DirListing,
   type FavoriteEntry,
   type FsEntry,
+  type SavedSearch,
   type ServerInfo,
   type SortBy,
   type SortDir,
@@ -111,7 +114,7 @@ export const COMMAND_KBDS = {
   toggleMarkdown: "⌘⇧V",
 } as const;
 
-export type CommandScope = "global" | "focused" | "selected" | "favorite";
+export type CommandScope = "global" | "focused" | "selected" | "favorite" | "saved";
 
 export interface Command {
   id: string;
@@ -146,7 +149,10 @@ export interface CommandActions {
   toggleFavorites: (paths: string[], add: boolean) => void;
   toggleClipbox: (entries: FsEntry[], add: boolean) => void;
   applyClipbox: (mode: "copy" | "move", destDir: string) => void;
-  openSearch: (dirPath: string) => void;
+  openSearch: (
+    dirPath: string,
+    preset?: { kind: "filter" | "ai"; query: string; regex?: boolean },
+  ) => void;
   navigate: (path: string) => void;
   refresh: () => void;
   setShowHidden: (updater: SetStateAction<boolean>) => void;
@@ -184,6 +190,7 @@ export interface CommandState {
   batchSelectedEntries: readonly FsEntry[];
   favorites?: readonly FavoriteEntry[];
   favoritePaths: ReadonlySet<string>;
+  savedSearches?: readonly SavedSearch[];
   clipbox: readonly ClipboxItemRef[];
   activitiesCount?: number;
   showHidden: boolean;
@@ -747,6 +754,21 @@ function createEntryCommands(
         keywords: ["inspect", "metadata", "permissions"],
         run: () => actions.inspectFolder(entry.path),
       });
+
+      if (!entry.broken) {
+        commands.push({
+          id: `${scope}.search`,
+          scope,
+          section: "open",
+          label: scope === "focused" ? "Search in Focused Folder" : "Search",
+          menuLabel: "Search",
+          icon: <IconSearchContent size="xs" />,
+          hint,
+          kbd: scope === "selected" ? COMMAND_KBDS.search : undefined,
+          keywords: ["find", "glob", "search", "/"],
+          run: () => actions.openSearch(entry.path),
+        });
+      }
     }
   }
 
@@ -947,24 +969,54 @@ export function createInspectorCommands(
         : [];
     }
     const parentColIdx = columns.findIndex((c) => c.path === parentDir(entry.path));
-    if (parentColIdx < 0) return [];
+    const resolvedColIdx =
+      parentColIdx >= 0 ? parentColIdx : columns.length > 0 ? columns.length - 1 : -1;
+    if (resolvedColIdx < 0) return [];
     const isOpenDir = columns.some((c) => c.path === entry.path);
+    const dirActions: CommandActions =
+      parentColIdx < 0 ? { ...actions, select: (e) => actions.navigate(e.path) } : actions;
     return createSelectedCommands(
       [entry],
-      parentColIdx,
+      resolvedColIdx,
       { ...opts, includeRedundantOpen: true },
-      actions,
+      dirActions,
     ).filter((c) => c.id !== "selected.info" && (!isOpenDir || c.id !== "selected.open"));
   }
 
   const parentColIdx = columns.findIndex((c) => c.path === parentDir(entry.path));
-  if (parentColIdx < 0) return [];
+  const resolvedColIdx =
+    parentColIdx >= 0 ? parentColIdx : columns.length > 0 ? columns.length - 1 : -1;
+  if (resolvedColIdx < 0) return [];
   return createSelectedCommands(
     [entry],
-    parentColIdx,
+    resolvedColIdx,
     { ...opts, includeRedundantOpen: true },
     actions,
   ).filter((c) => c.id !== "selected.open");
+}
+
+export function createSavedSearchCommands(
+  searches: readonly SavedSearch[],
+  targetDir: string | undefined,
+  actions: CommandActions,
+): Command[] {
+  if (!targetDir || searches.length === 0) return [];
+  return searches.map((saved) => ({
+    id: `saved:${saved.id}`,
+    scope: "saved",
+    section: "saved",
+    label: saved.name,
+    icon:
+      saved.kind === "ai" ? <IconSparkle size="xs" kind="accent" /> : <IconBookmark size="xs" />,
+    hint: saved.regex ? `.* ${saved.query}` : saved.query,
+    keywords: ["search", "saved", saved.query],
+    run: () =>
+      actions.openSearch(targetDir, {
+        kind: saved.kind,
+        query: saved.query,
+        ...(saved.regex && { regex: true }),
+      }),
+  }));
 }
 
 export function createFavoriteCommands(
@@ -1000,6 +1052,13 @@ export function createFavoriteCommands(
 export function buildCommands(state: CommandState, actions: CommandActions) {
   const global = createGlobalCommands(state, actions);
   const favorites = state.favorites ? createFavoriteCommands(state.favorites, actions) : [];
+  const searchTargetDir =
+    state.focused && isDirEntry(state.focused) && !state.focused.broken
+      ? state.focused.path
+      : state.activeColumn?.path;
+  const saved = state.savedSearches
+    ? createSavedSearchCommands(state.savedSearches, searchTargetDir, actions)
+    : [];
   const entryOpts = {
     serverId: state.serverId,
     favoritePaths: state.favoritePaths,
@@ -1027,7 +1086,7 @@ export function buildCommands(state: CommandState, actions: CommandActions) {
   const focused = focusedEntry
     ? createEntryCommands([focusedEntry], state.activeColIdx, "focused", entryOpts, actions)
     : [];
-  const all = [...selected, ...focused, ...global, ...favorites];
+  const all = [...selected, ...focused, ...global, ...saved, ...favorites];
   const byId = new Map(all.map((cmd) => [cmd.id, cmd]));
   const selectedLabel =
     state.batchSelectedEntries.length > 1
@@ -1047,6 +1106,13 @@ export function buildCommands(state: CommandState, actions: CommandActions) {
       label: state.activeColumn ? `Global · ${state.activeColumn.name}` : "Global",
       items: global,
     },
+    {
+      id: "saved",
+      label: searchTargetDir
+        ? `Saved Searches · ${searchTargetDir === "/" ? "/" : searchTargetDir.slice(searchTargetDir.lastIndexOf("/") + 1)}`
+        : "Saved Searches",
+      items: saved,
+    },
     { id: "favorites", label: "Favorites", items: favorites },
   ].filter((group) => group.items.length > 0);
   return {
@@ -1054,6 +1120,7 @@ export function buildCommands(state: CommandState, actions: CommandActions) {
     global,
     selected,
     focused,
+    saved,
     favorites,
     groups,
     byId,
@@ -1145,6 +1212,7 @@ export function useCommandRegistry(
     batchSelectedEntries,
     favorites,
     favoritePaths,
+    savedSearches,
     clipbox,
     activitiesCount,
     showHidden,
@@ -1170,6 +1238,7 @@ export function useCommandRegistry(
         batchSelectedEntries,
         favorites,
         favoritePaths,
+        savedSearches,
         clipbox,
         activitiesCount,
         showHidden,
@@ -1201,6 +1270,7 @@ export function useCommandRegistry(
     inspectorFull,
     nextColumnPath,
     paletteOpen,
+    savedSearches,
     selectedPaths,
     serverId,
     servers,

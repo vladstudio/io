@@ -45,7 +45,8 @@ function makeRecorder() {
     toggleFavorites: (paths, add) => calls.push(["toggleFavorites", paths, add]),
     toggleClipbox: (entries, add) => calls.push(["toggleClipbox", entries.map((e) => e.path), add]),
     applyClipbox: (mode, destDir) => calls.push(["applyClipbox", mode, destDir]),
-    openSearch: (dirPath) => calls.push(["openSearch", dirPath]),
+    openSearch: (dirPath, preset) =>
+      calls.push(preset ? ["openSearch", dirPath, preset] : ["openSearch", dirPath]),
     navigate: (path) => calls.push(["navigate", path]),
     refresh: () => calls.push(["refresh"]),
     setShowHidden: (updater) =>
@@ -841,5 +842,155 @@ describe("command registry", () => {
         (c) => c.id === "selected.copy-content",
       ),
     ).toBe(false);
+  });
+
+  test("exposes saved searches in palette and supports inspector commands for search results outside open columns", () => {
+    const { calls, actions } = makeRecorder();
+    const rootCol = makeDir("/", [makeEntry("/projects", { kind: "dir" })]);
+    const projCol = makeDir("/projects");
+    const deepFile = makeEntry("/projects/app/src/index.ts");
+    const deepDir = makeEntry("/projects/app/src", { kind: "dir" });
+
+    const cmds = buildCommands(
+      makeState({
+        activeColumn: projCol,
+        activeColIdx: 1,
+        savedSearches: [
+          { id: "s1", name: "Recent images", kind: "filter", query: "type:image newer:7d" },
+          { id: "s2", name: "Summarize", kind: "ai", query: "summarize this folder" },
+        ],
+      }),
+      actions,
+    );
+    const savedGroup = cmds.groups.find((g) => g.id === "saved");
+    expect(savedGroup?.items.map((c) => c.id)).toEqual(["saved:s1", "saved:s2"]);
+    expect(cmds.run("saved:s1")).toBe(true);
+    expect(cmds.run("saved:s2")).toBe(true);
+
+    const fileInspector = createInspectorCommands(
+      deepFile,
+      [rootCol, projCol],
+      { favoritePaths: new Set(), clipbox: [] },
+      actions,
+    );
+    expect(fileInspector.some((c) => c.id === "selected.copy-path")).toBe(true);
+    expect(fileInspector.some((c) => c.id === "selected.delete")).toBe(true);
+
+    const dirInspector = createInspectorCommands(
+      deepDir,
+      [rootCol, projCol],
+      { favoritePaths: new Set(), clipbox: [] },
+      actions,
+    );
+    dirInspector.find((c) => c.id === "selected.open")?.run();
+
+    expect(calls).toEqual([
+      ["openSearch", "/projects", { kind: "filter", query: "type:image newer:7d" }],
+      ["openSearch", "/projects", { kind: "ai", query: "summarize this folder" }],
+      ["navigate", "/projects/app/src"],
+    ]);
+  });
+
+  test("exposes Search in folder entry context menu and targets focused folder before parent column", () => {
+    const { calls, actions } = makeRecorder();
+    const usersCol = makeDir("/Users", [
+      makeEntry("/Users/Shared", { kind: "dir" }),
+      makeEntry("/Users/vlad", { kind: "dir" }),
+      makeEntry("/Users/.localized"),
+    ]);
+    const vlad = usersCol.entries[1]!;
+    const shared = usersCol.entries[0]!;
+    const dotLocalized = usersCol.entries[2]!;
+
+    // Single focused folder: selected.search targets /Users/vlad (not parent /Users) and shows in menu
+    const focusedDirCmds = buildCommands(
+      makeState({
+        activeColumn: usersCol,
+        activeColIdx: 1,
+        batchSelectedEntries: [vlad],
+        focused: vlad,
+        selectedPaths: [vlad.path],
+        savedSearches: [{ id: "s1", name: "Recent", kind: "filter", query: "newer:7d" }],
+      }),
+      actions,
+    );
+    expect(focusedDirCmds.byId.get("selected.search")?.menuLabel).toBe("Search");
+    expect(focusedDirCmds.byId.get("selected.search")?.kbd).toBe(COMMAND_KBDS.search);
+    expect(focusedDirCmds.groups.find((g) => g.id === "saved")?.label).toBe(
+      "Saved Searches · vlad",
+    );
+    expect(focusedDirCmds.run(["selected.search", "focused.search", "global.search"])).toBe(true);
+    expect(focusedDirCmds.run("saved:s1")).toBe(true);
+
+    // Multi-select ending on folder: falls back to focused.search -> /Users/vlad
+    const batchCmds = buildCommands(
+      makeState({
+        activeColumn: usersCol,
+        activeColIdx: 1,
+        batchSelectedEntries: [shared, vlad],
+        focused: vlad,
+        selectedPaths: [shared.path, vlad.path],
+      }),
+      actions,
+    );
+    expect(batchCmds.byId.has("selected.search")).toBe(false);
+    expect(batchCmds.byId.get("focused.search")?.menuLabel).toBe("Search");
+    expect(batchCmds.run(["selected.search", "focused.search", "global.search"])).toBe(true);
+
+    // Focused file: falls back to global.search -> parent /Users
+    const fileCmds = buildCommands(
+      makeState({
+        activeColumn: usersCol,
+        activeColIdx: 1,
+        batchSelectedEntries: [dotLocalized],
+        focused: dotLocalized,
+        selectedPaths: [dotLocalized.path],
+      }),
+      actions,
+    );
+    expect(fileCmds.byId.has("selected.search")).toBe(false);
+    expect(fileCmds.run(["selected.search", "focused.search", "global.search"])).toBe(true);
+
+    // Entry context menu includes Search for non-broken dirs, omits for broken dir symlinks
+    const brokenDir = makeEntry("/Users/broken-link", { kind: "symlink", broken: true });
+    expect(
+      createSelectedCommands([vlad], 1, { favoritePaths: new Set(), clipbox: [] }, actions).some(
+        (c) => c.id === "selected.search",
+      ),
+    ).toBe(true);
+    expect(
+      createSelectedCommands(
+        [brokenDir],
+        1,
+        { favoritePaths: new Set(), clipbox: [] },
+        actions,
+      ).some((c) => c.id === "selected.search"),
+    ).toBe(false);
+
+    expect(calls).toEqual([
+      ["openSearch", "/Users/vlad"],
+      ["openSearch", "/Users/vlad", { kind: "filter", query: "newer:7d" }],
+      ["openSearch", "/Users/vlad"],
+      ["openSearch", "/Users"],
+    ]);
+
+    const regexCalls = makeRecorder();
+    const regexCmds = buildCommands(
+      makeState({
+        activeColumn: usersCol,
+        activeColIdx: 1,
+        batchSelectedEntries: [vlad],
+        focused: vlad,
+        selectedPaths: [vlad.path],
+        savedSearches: [
+          { id: "s-re", name: "Regex", kind: "filter", query: "^app.*\\.tsx$", regex: true },
+        ],
+      }),
+      regexCalls.actions,
+    );
+    expect(regexCmds.run("saved:s-re")).toBe(true);
+    expect(regexCalls.calls).toEqual([
+      ["openSearch", "/Users/vlad", { kind: "filter", query: "^app.*\\.tsx$", regex: true }],
+    ]);
   });
 });

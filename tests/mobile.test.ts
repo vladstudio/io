@@ -112,6 +112,87 @@ describe("mobile helpers", () => {
     expect(
       resolveMobileUpTarget({ inspectFolder: null, inspectorEntry: null, leafColumn: root }),
     ).toBeNull();
+    expect(
+      resolveMobileUpTarget({
+        inspectFolder: null,
+        inspectorEntry: null,
+        leafColumn: src,
+        searchRootPath: "/src",
+      }),
+    ).toEqual({ kind: "close-search" });
+    expect(
+      resolveMobileUpTarget({
+        inspectFolder: null,
+        inspectorEntry: file,
+        leafColumn: src,
+        searchRootPath: "/src",
+      }),
+    ).toEqual({ kind: "close-search-inspector" });
+
+    const searchView = resolveMobileViewState({
+      columns: [root, src],
+      focused: makeEntry("/src/nested/deep.ts"),
+      inspectFolder: null,
+      batchSelectedEntries: [makeEntry("/src/nested/deep.ts")],
+      filters: {},
+      searchRootPath: "/src",
+    });
+    expect(searchView.inspectorEntry?.path).toBe("/src/nested/deep.ts");
+
+    const searchList = resolveMobileViewState({
+      columns: [root, src],
+      focused: srcDir,
+      inspectFolder: null,
+      batchSelectedEntries: [srcDir],
+      filters: {},
+      searchRootPath: "/src",
+    });
+    expect(searchList.inspectorEntry).toBeNull();
+    expect(searchList.focused?.path).toBe("/src");
+
+    // Folder opened from Magic Folder search on mobile renders suffix FolderColumn view & up navigation
+    const subCol = makeDir("/src/sub", [file]);
+    const sub2Col = makeDir("/src/sub/deep", [makeEntry("/src/sub/deep/x.ts")]);
+    const suffixView = resolveMobileViewState({
+      columns: [root, subCol],
+      focused: makeEntry("/src/sub", { kind: "dir" }),
+      inspectFolder: null,
+      batchSelectedEntries: [makeEntry("/src/sub", { kind: "dir" })],
+      filters: { "/src/sub": "a" },
+      searchRootPath: "/src",
+    });
+    expect(suffixView.inspectorEntry).toBeNull();
+    expect(suffixView.activeColumn?.path).toBe("/src/sub");
+    expect(suffixView.focused).toBeNull();
+    expect(suffixView.filter).toBe("a");
+
+    expect(
+      resolveMobileUpTarget({
+        inspectFolder: null,
+        inspectorEntry: null,
+        leafColumn: subCol,
+        columns: [root, subCol],
+        searchRootPath: "/src",
+      }),
+    ).toEqual({ kind: "close-search-inspector" });
+    expect(
+      resolveMobileUpTarget({
+        inspectFolder: null,
+        inspectorEntry: null,
+        leafColumn: sub2Col,
+        columns: [root, subCol, sub2Col],
+        searchRootPath: "/src",
+      }),
+    ).toEqual({ kind: "navigate", path: "/src/sub", preserveSearch: true });
+    expect(
+      resolveMobileUpTarget({
+        inspectFolder: null,
+        inspectorEntry: makeEntry("/src/sub/a.ts"),
+        leafColumn: subCol,
+        columns: [root, subCol],
+        searchRootPath: "/src",
+      }),
+    ).toEqual({ kind: "navigate", path: "/src/sub", preserveSearch: true });
   });
 
   test("canPopHistoryTo detects matching ioPrevPath or Navigation API previous URL", () => {

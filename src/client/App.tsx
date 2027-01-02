@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import {
   Button,
@@ -17,17 +17,19 @@ import {
 } from "vui";
 import { LOCAL_SERVER_ID, isDirEntry, isServerDisconnected, type FsEntry } from "../shared/types";
 import { canCopyClipboxTo, canMoveClipboxTo, clipboxPathsForServer } from "./clipbox";
-import { useCommandRegistry, type CommandActions } from "./commands";
+import { createSelectedCommands, useCommandRegistry, type CommandActions } from "./commands";
 import { ActionDialogs, type DialogAction } from "./components/ActionDialogs";
 import { ActivitiesPopover } from "./components/ActivitiesPopover";
 import { CommandPalette } from "./components/CommandPalette";
 import { FolderColumn } from "./components/FolderColumn";
 import { InspectorColumn } from "./components/InspectorColumn";
 import { ClipboxPopover, FavoritesPopover } from "./components/PathListPopover";
+import { SearchColumn } from "./components/SearchColumn";
 import { ServerSelector } from "./components/ServerSelector";
 import { TopBar } from "./components/TopBar";
 import { getColumnFilter } from "./hooks/columnFilters";
 import { useActivities } from "./hooks/useActivities";
+import { getSearchPrefixEnd } from "./hooks/useNavigation";
 import { useWorkspace } from "./hooks/useWorkspace";
 import type { SelectMode } from "./store";
 import {
@@ -122,7 +124,7 @@ function isInColumnsContext(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return (
     Boolean(target.closest("[data-io-columns]")) &&
-    !target.closest('[data-io-inspector], [role="separator"]')
+    !target.closest('[data-io-inspector], [data-io-search-panel], [role="separator"]')
   );
 }
 
@@ -191,6 +193,26 @@ function focusActiveColumnEntry(): void {
   target?.focus({ preventScroll: true });
 }
 
+function focusColumnEntry(colIdx: number): void {
+  const col = `[data-io-col="${colIdx}"]`;
+  const target =
+    document.querySelector<HTMLElement>(`${col} button[data-io-entry][data-io-focused]`) ??
+    document.querySelector<HTMLElement>(`${col} button[data-io-entry][data-io-in-path]`) ??
+    document.querySelector<HTMLElement>(`${col} button[data-io-entry][tabindex="0"]`) ??
+    document.querySelector<HTMLElement>(`${col} button[data-io-entry]`);
+  target?.focus({ preventScroll: true });
+}
+
+function focusSearchPanel(): void {
+  const target =
+    document.querySelector<HTMLElement>(
+      "[data-io-search-panel] [data-io-search-row][data-io-focused]",
+    ) ??
+    document.querySelector<HTMLElement>("[data-io-search-panel] [data-io-search-row]") ??
+    document.querySelector<HTMLElement>("[data-io-search-panel] input");
+  target?.focus({ preventScroll: true });
+}
+
 function focusInspector(): void {
   const target =
     document.querySelector<HTMLElement>("[data-io-inspector] .scroll-area-viewport") ??
@@ -217,10 +239,11 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   const [activitiesOpen, setActivitiesOpen] = useState(false);
 
   const { activities, cancelActivity } = activitiesState;
-  const { session, nav, favorites, clipbox, fileOps } = workspace;
+  const { session, nav, favorites, searches, clipbox, fileOps } = workspace;
   const { actions: sessionActions } = session;
   const { actions: navActions } = nav;
   const { actions: favActions } = favorites;
+  const { actions: searchActions } = searches;
   const { actions: clipboxActions } = clipbox;
   const { serverId, activeServer, servers, serversLoading, configError, wsConnected } = session;
   const {
@@ -235,6 +258,11 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     filters,
     filter,
     loading,
+    search,
+    searchRootPath,
+    searchEntries,
+    searchFocusSeq,
+    searchRefreshSeq,
   } = nav;
 
   const clipboxPaths = useMemo(
@@ -266,8 +294,9 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         inspectFolder,
         batchSelectedEntries,
         filters,
+        searchRootPath,
       }),
-    [batchSelectedEntries, columns, filters, focused, inspectFolder],
+    [batchSelectedEntries, columns, filters, focused, inspectFolder, searchRootPath],
   );
   const inspectorEntry = mobileView.inspectorEntry;
   const mobileLeafPath = mobileView.leafColumn?.path ?? "";
@@ -298,7 +327,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   }, [inspectorEntry, isMobile]);
 
   const navigateToPath = useCallback(
-    (targetPath: string, opts?: { replace?: boolean }) => {
+    (targetPath: string, opts?: { replace?: boolean; preserveSearch?: boolean }) => {
       const shouldFocus = !isMobile;
       pendingFocusPathRef.current = shouldFocus ? targetPath : null;
       const focusSeq = ++navFocusSeqRef.current;
@@ -372,27 +401,63 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         inspectFolder,
         inspectorEntry,
         leafColumn: mobileView.leafColumn,
+        columns,
+        searchRootPath,
       }),
-    [inspectFolder, inspectorEntry, mobileView.leafColumn],
+    [columns, inspectFolder, inspectorEntry, mobileView.leafColumn, searchRootPath],
   );
 
   const handleMobileBack = useCallback(() => {
     if (!mobileUpTarget) return;
     navigateUpMobile(mobileUpTarget, {
       closeInspectFolder: closeInspector,
+      closeSearchInspector: navActions.clearSearchSelection,
+      closeSearch: navActions.closeSearch,
       navigate: navigateToPath,
     });
-  }, [closeInspector, mobileUpTarget, navigateToPath]);
+  }, [
+    closeInspector,
+    mobileUpTarget,
+    navActions.clearSearchSelection,
+    navActions.closeSearch,
+    navigateToPath,
+  ]);
+
+  const searchPrefixEnd = useMemo(
+    () => getSearchPrefixEnd(columns, searchRootPath),
+    [columns, searchRootPath],
+  );
+  const searchNextColumnPath =
+    searchPrefixEnd >= 0 ? columns[searchPrefixEnd + 1]?.path : undefined;
 
   const activeColumn = columns[activeContext.colIdx];
   const nextColumnPath =
-    activeContext.colIdx >= 0 ? columns[activeContext.colIdx + 1]?.path : undefined;
+    activeContext.colIdx >= 0
+      ? activeContext.colIdx === searchPrefixEnd
+        ? searchRootPath !== "/"
+          ? (searchRootPath ?? undefined)
+          : undefined
+        : columns[activeContext.colIdx + 1]?.path
+      : undefined;
 
   const effectiveActiveColumn = isMobile ? mobileView.activeColumn : activeColumn;
   const effectiveActiveColIdx = isMobile ? mobileView.activeColIdx : activeContext.colIdx;
+  const inSearchSuffix =
+    searchPrefixEnd >= 0 &&
+    effectiveActiveColIdx > searchPrefixEnd &&
+    columns[effectiveActiveColIdx]?.path !== searchRootPath;
+  const inSearchResults =
+    Boolean(searchRootPath) &&
+    (isMobile ? !inSearchSuffix : !inSearchSuffix || focused?.path === searchNextColumnPath);
+
   const effectiveActiveEntries = useMemo(
-    () => (effectiveActiveColIdx >= 0 ? (visibleEntriesByCol[effectiveActiveColIdx] ?? []) : []),
-    [effectiveActiveColIdx, visibleEntriesByCol],
+    () =>
+      inSearchResults
+        ? searchEntries
+        : effectiveActiveColIdx >= 0
+          ? (visibleEntriesByCol[effectiveActiveColIdx] ?? [])
+          : [],
+    [effectiveActiveColIdx, inSearchResults, searchEntries, visibleEntriesByCol],
   );
   const effectiveFilter = isMobile ? mobileView.filter : filter;
   const effectiveFocused = isMobile ? mobileView.focused : focused;
@@ -405,18 +470,22 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     !effectiveActiveColumn.error &&
     (!isMobile || !inspectorEntry) &&
     !isInspectorFull &&
-    effectiveFilter.length === 0 &&
+    (inSearchResults || effectiveFilter.length === 0) &&
     effectiveActiveEntries.length > 0,
   );
+  const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   const canSelectAll =
     canSelectAllInView &&
-    ((isMobile && !selectMode) || effectiveSelectedEntries.length < effectiveActiveEntries.length);
+    (inSearchResults
+      ? effectiveActiveEntries.some((e) => !selectedSet.has(e.path))
+      : (isMobile && !selectMode) ||
+        effectiveSelectedEntries.length < effectiveActiveEntries.length);
 
   const selectAllInActiveColumn = useCallback(() => {
     if (!canSelectAllInView || !effectiveActiveColumn) return;
     if (isMobile) setSelectMode(true);
-    navActions.selectAll(effectiveActiveColumn.path);
-  }, [canSelectAllInView, effectiveActiveColumn, isMobile, navActions]);
+    navActions.selectAll(inSearchResults ? undefined : effectiveActiveColumn.path);
+  }, [canSelectAllInView, effectiveActiveColumn, inSearchResults, isMobile, navActions]);
 
   const commandActions = useMemo<CommandActions>(
     () => ({
@@ -436,9 +505,9 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         void clipboxActions.applyClipbox(mode, serverId, destDir, (res) =>
           navActions.applyMutation(res, serverId),
         ),
-      openSearch: (dirPath) => {
+      openSearch: (dirPath, preset) => {
         pendingFocusPathRef.current = null;
-        setDialogAction({ kind: "search", dirPath });
+        navActions.openSearch(dirPath, preset);
       },
       navigate: navigateToPath,
       refresh: navActions.refreshAll,
@@ -502,6 +571,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       batchSelectedEntries: effectiveSelectedEntries,
       favorites: favorites.items,
       favoritePaths: favorites.paths,
+      savedSearches: searches.items,
       clipbox: clipbox.items,
       activitiesCount: activities.length,
       showHidden: prefs.showHidden,
@@ -526,7 +596,9 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   const focusTargetPath =
     activeContext.rowIdx >= 0
       ? activeContext.entries[activeContext.rowIdx]?.path
-      : activeContext.entries[0]?.path;
+      : searchRootPath && activeContext.entries.some((e) => e.path === searchRootPath)
+        ? searchRootPath
+        : activeContext.entries[0]?.path;
 
   const isServerConnecting =
     activeServer?.status === "connecting" || (serversLoading && !activeServer);
@@ -574,8 +646,19 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   useHotkeys(
     ["mod+f", "mod+period"],
     (ev, { hotkey }) => {
-      if (!ev.repeat) {
-        commands.run(hotkey === "mod+f" ? "global.search" : "global.toggle-hidden");
+      if (ev.repeat) return;
+      if (hotkey === "mod+f") {
+        if (
+          searchRootPath &&
+          ev.target instanceof Element &&
+          ev.target.closest("[data-io-search-panel]")
+        ) {
+          navActions.openSearch(searchRootPath);
+        } else {
+          commands.run(["selected.search", "focused.search", "global.search"]);
+        }
+      } else {
+        commands.run("global.toggle-hidden");
       }
     },
     {
@@ -689,7 +772,12 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
 
   useTypeFilter({
     enabled:
-      !isMobile && !isInspectorFull && !isServerBlocked && !overlayOpen && columns.length > 0,
+      !isMobile &&
+      !isInspectorFull &&
+      !isServerBlocked &&
+      !overlayOpen &&
+      !inSearchResults &&
+      columns.length > 0,
     filter: navActions.getActiveFilter,
     setFilter: navActions.setFilter,
     ignoreEvent: isInOverlay,
@@ -717,12 +805,28 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         step = 1,
       ) => {
         navFocusSeqRef.current += 1;
+        const movingLeftToSearch =
+          dir === "left" && searchPrefixEnd >= 0 && activeContext.colIdx === searchPrefixEnd + 1;
         const nextPath = navActions.moveFocus(dir, expand, step);
-        if (nextPath && focusAfterNav) pendingFocusPathRef.current = nextPath;
+        if (nextPath && focusAfterNav) {
+          pendingFocusPathRef.current = nextPath;
+          if (movingLeftToSearch) {
+            requestAnimationFrame(() => {
+              if (pendingFocusPathRef.current === nextPath) {
+                pendingFocusPathRef.current = null;
+                focusSearchPanel();
+              }
+            });
+          }
+        }
       };
 
       const nav = NAV_KEY_TARGET[hotkey];
       if (nav) {
+        if (nav.dir === "right" && searchRootPath && activeContext.colIdx === searchPrefixEnd) {
+          focusSearchPanel();
+          return;
+        }
         stepNav(nav.dir, nav.expand, nav.paged ? getActivePageStep() : 1);
         return;
       }
@@ -742,7 +846,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       } else if (hotkey === "space") {
         if (!ev.repeat) navActions.toggleFocusedSelection();
       } else if (hotkey === "slash") {
-        commands.run("global.search");
+        commands.run(["selected.search", "focused.search", "global.search"]);
       } else if (hotkey === "backspace" || hotkey === "delete" || hotkey === "mod+backspace") {
         commands.run(["selected.delete", "focused.delete"]);
       } else if (hotkey === "escape") {
@@ -751,8 +855,15 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
           "global.close-inspector",
           "global.clear-selection",
         ]);
-        if (!ran && !isInColumnsContext(ev.target)) {
-          focusActiveColumnEntry();
+        if (!ran) {
+          if (searchRootPath && isInspectorTarget(ev.target)) {
+            if (inSearchResults) focusSearchPanel();
+            else focusActiveColumnEntry();
+          } else if (searchRootPath) {
+            navActions.closeSearch();
+          } else if (!isInColumnsContext(ev.target)) {
+            focusActiveColumnEntry();
+          }
         }
       }
     },
@@ -776,6 +887,86 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   const canMoveClipboxHere = Boolean(
     clipboxDestDir && canMoveClipboxTo(clipbox.items, serverId, clipboxDestDir),
   );
+
+  const closeSearchPanel = useCallback(() => {
+    navActions.closeSearch();
+    if (!isMobile) {
+      requestAnimationFrame(() => focusActiveColumnEntry());
+    }
+  }, [isMobile, navActions]);
+
+  const searchEntryCommands = useCallback(
+    (entries: FsEntry[]) =>
+      createSelectedCommands(
+        entries,
+        Math.max(0, activeContext.colIdx),
+        {
+          serverId,
+          favoritePaths: favorites.paths,
+          clipbox: clipbox.items,
+          focusedPath: focused?.path ?? null,
+          nextColumnPath: searchNextColumnPath,
+        },
+        {
+          ...commandActions,
+          select: (entry) => navActions.selectSearchEntry(entry, "single"),
+        },
+      ),
+    [
+      activeContext.colIdx,
+      clipbox.items,
+      commandActions,
+      favorites.paths,
+      focused?.path,
+      navActions,
+      searchNextColumnPath,
+      serverId,
+    ],
+  );
+
+  const searchNode = search ? (
+    <SearchColumn
+      serverId={serverId}
+      search={search}
+      showHidden={prefs.showHidden}
+      nextColumnPath={searchNextColumnPath}
+      focusedPath={focused?.path ?? null}
+      selectedPaths={selectedPaths}
+      hasInspector={Boolean(inspectorEntry)}
+      pendingFocusPathRef={pendingFocusPathRef}
+      favoritePaths={favorites.paths}
+      clipboxPaths={clipboxPaths}
+      savedSearches={searches.items}
+      aiConfigured={searches.aiConfigured}
+      focusSeq={searchFocusSeq}
+      refreshSeq={searchRefreshSeq}
+      isMobile={isMobile}
+      onClose={closeSearchPanel}
+      onFocusParentColumn={() =>
+        searchPrefixEnd >= 0 ? focusColumnEntry(searchPrefixEnd) : focusActiveColumnEntry()
+      }
+      onStepIntoFolder={(entry) => {
+        if (searchNextColumnPath !== entry.path) return;
+        navFocusSeqRef.current += 1;
+        const nextPath = navActions.stepIntoSearchFolder();
+        if (nextPath) pendingFocusPathRef.current = nextPath;
+      }}
+      onFocusInspector={focusInspector}
+      onUpdateSearch={navActions.updateSearch}
+      onRunSaved={(saved) =>
+        navActions.openSearch(search.rootPath, {
+          kind: saved.kind,
+          query: saved.query,
+          ...(saved.regex && { regex: true }),
+        })
+      }
+      onResultsChange={navActions.setSearchEntries}
+      onSelectEntry={navActions.selectSearchEntry}
+      onSaveSearch={searchActions.saveSearch}
+      onDeleteSearch={(id) => void searchActions.deleteSearch(id)}
+      entryCommands={searchEntryCommands}
+    />
+  ) : null;
 
   const inspectorNode = inspectorEntry ? (
     <InspectorColumn
@@ -946,6 +1137,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       ) : isMobile ? (
         <VGroup isMax min_h={0} pad="xs" data-io-columns="">
           {inspectorNode ??
+            (!inSearchSuffix ? searchNode : null) ??
             (mobileView.leafColumn ? (
               <FolderColumn
                 key={mobileView.leafColumn.path}
@@ -1000,32 +1192,39 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
                     <Group ref={trackRef} isMax min_h={0} pad="xs" gap="sm" align="stretch">
                       {columns.map((col, index) => {
                         const isActiveCol = index === activeContext.colIdx;
-                        const nextCol = columns[index + 1];
+                        const isSearchParent = index === searchPrefixEnd;
+                        const colNextPath = isSearchParent
+                          ? searchRootPath !== "/"
+                            ? (searchRootPath ?? undefined)
+                            : undefined
+                          : columns[index + 1]?.path;
                         const colFilter = getColumnFilter(filters, col.path);
                         return (
-                          <FolderColumn
-                            key={col.path}
-                            columnIndex={index}
-                            column={col}
-                            entries={visibleEntriesByCol[index] ?? col.entries}
-                            filter={colFilter || undefined}
-                            onFilterChange={
-                              colFilter
-                                ? (next) => !next && navActions.clearFilter(col.path)
-                                : undefined
-                            }
-                            nextColumnPath={nextCol?.path}
-                            focusedPath={focused?.path ?? null}
-                            selectedPaths={selectedPaths}
-                            tabTargetPath={isActiveCol ? focusTargetPath : undefined}
-                            pendingFocusPathRef={pendingFocusPathRef}
-                            isActive={isActiveCol}
-                            favoritePaths={favorites.paths}
-                            clipboxPaths={clipboxPaths}
-                            onSelectEntry={selectEntry}
-                            folderCommands={commands.folderFor}
-                            entryCommands={commands.selectedFor}
-                          />
+                          <Fragment key={col.path}>
+                            <FolderColumn
+                              columnIndex={index}
+                              column={col}
+                              entries={visibleEntriesByCol[index] ?? col.entries}
+                              filter={colFilter || undefined}
+                              onFilterChange={
+                                colFilter
+                                  ? (next) => !next && navActions.clearFilter(col.path)
+                                  : undefined
+                              }
+                              nextColumnPath={colNextPath}
+                              focusedPath={focused?.path ?? null}
+                              selectedPaths={selectedPaths}
+                              tabTargetPath={isActiveCol ? focusTargetPath : undefined}
+                              pendingFocusPathRef={pendingFocusPathRef}
+                              isActive={isActiveCol}
+                              favoritePaths={favorites.paths}
+                              clipboxPaths={clipboxPaths}
+                              onSelectEntry={selectEntry}
+                              folderCommands={commands.folderFor}
+                              entryCommands={commands.selectedFor}
+                            />
+                            {isSearchParent && searchNode}
+                          </Fragment>
                         );
                       })}
                     </Group>
@@ -1057,14 +1256,12 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       <ActionDialogs
         serverId={serverId}
         action={dialogAction}
-        showHidden={prefs.showHidden}
         onClose={() => setDialogAction(null)}
         onCompleted={(res) => void navActions.applyMutation(res, serverId)}
         onDeleteEntries={(entries) => {
           clearSelectMode();
           void fileOps.deleteEntries(entries);
         }}
-        onNavigate={navigateToPath}
       />
     </VGroup>
   );
