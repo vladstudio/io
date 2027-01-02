@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useRef,
+  useState,
   type Dispatch,
   type Ref,
   type SetStateAction,
@@ -132,3 +133,112 @@ export const FilterInput = ({
     />
   );
 };
+
+/** Shared arrow-key + Enter list navigation state and handlers for Popover listboxes. */
+export function usePopupListNav({
+  open,
+  count,
+  onOpenChange,
+  onSelect,
+  initialIndex = -1,
+  minIndex = -1,
+  focusOnOpen = false,
+  resetOnTab = false,
+  onKeyDown: extraKeyDown,
+}: {
+  open: boolean;
+  count: number;
+  onOpenChange: (open: boolean) => void;
+  onSelect: (index: number) => boolean | void;
+  initialIndex?: number | (() => number);
+  minIndex?: number;
+  focusOnOpen?: boolean;
+  resetOnTab?: boolean;
+  onKeyDown?: (ev: KeyboardEvent, activeIdx: number, focusPopup: () => void) => boolean | void;
+}) {
+  const [navIdx, setNavIdx] = useState(-1);
+  const [skipFinalFocus, setSkipFinalFocus] = useState(false);
+  const popupRef = useRef<HTMLDivElement>(null);
+
+  const activeIdx = count === 0 ? -1 : Math.min(Math.max(navIdx, minIndex), count - 1);
+
+  const focusPopup = useCallback(() => {
+    popupRef.current?.closest<HTMLElement>('[role="dialog"]')?.focus({ preventScroll: true });
+  }, []);
+
+  const latestInitRef = useRef({ initialIndex, focusOnOpen });
+  latestInitRef.current = { initialIndex, focusOnOpen };
+
+  useEffect(() => {
+    if (!open) {
+      setNavIdx(-1);
+      return;
+    }
+    setSkipFinalFocus(false);
+    const { initialIndex: init, focusOnOpen: focus } = latestInitRef.current;
+    setNavIdx(typeof init === "function" ? init() : init);
+    if (!focus) return;
+    const frame = requestAnimationFrame(focusPopup);
+    return () => cancelAnimationFrame(frame);
+  }, [focusPopup, open]);
+
+  const selectIndex = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= count) return false;
+      if (onSelect(index) === false) return false;
+      setSkipFinalFocus(true);
+      onOpenChange(false);
+      return true;
+    },
+    [count, onOpenChange, onSelect],
+  );
+
+  const extraKeyDownRef = useRef(extraKeyDown);
+  extraKeyDownRef.current = extraKeyDown;
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.isComposing) return;
+      if (extraKeyDownRef.current?.(ev, activeIdx, focusPopup)) return;
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+      if (resetOnTab && ev.key === "Tab") {
+        setNavIdx(-1);
+        return;
+      }
+      if (count === 0) return;
+
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        focusPopup();
+        setNavIdx((prev) =>
+          ev.key === "ArrowDown"
+            ? prev < 0
+              ? 0
+              : Math.min(prev + 1, count - 1)
+            : prev <= 0
+              ? 0
+              : prev - 1,
+        );
+      } else if (ev.key === "Enter" && activeIdx >= 0) {
+        if (ev.target instanceof Element && ev.target.closest("button")) return;
+        ev.preventDefault();
+        selectIndex(activeIdx);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open, count, activeIdx, focusPopup, resetOnTab, selectIndex]);
+
+  return {
+    popupRef,
+    navIdx,
+    activeIdx,
+    setNavIdx,
+    setSkipFinalFocus,
+    focusPopup,
+    selectIndex,
+    finalFocus: skipFinalFocus ? (false as const) : undefined,
+  };
+}

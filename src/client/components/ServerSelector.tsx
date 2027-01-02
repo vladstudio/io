@@ -20,6 +20,7 @@ import {
 } from "vui";
 import { LOCAL_SERVER_ID, isServerDisconnected, type ServerInfo } from "../../shared/types";
 import { EntryRowLabel } from "../fileIcon";
+import { usePopupListNav } from "../typeFilter";
 
 interface ServerSelectorProps {
   open: boolean;
@@ -50,6 +51,17 @@ export const ServerSelector = ({
   const hasError = isServerDisconnected(active) || (!serversLoading && !active);
   const hasOnlyLocal = servers.length <= 1 && !serversLoading && !configError;
 
+  const nav = usePopupListNav({
+    open,
+    count: servers.length,
+    onOpenChange,
+    initialIndex: () => servers.findIndex((s) => s.id === serverId),
+    focusOnOpen: true,
+    onSelect: (idx) => {
+      onSelectServer(servers[idx]!.id);
+    },
+  });
+
   return (
     <Popover
       state={[
@@ -62,6 +74,7 @@ export const ServerSelector = ({
       align="start"
       side="bottom"
       ariaLabel="Servers"
+      finalFocus={nav.finalFocus}
       cardProps={{ w: { md: 18, sm: 16 }, pad: "none", gap: "none" }}
       trigger={
         <Button
@@ -91,7 +104,7 @@ export const ServerSelector = ({
         </Button>
       }
     >
-      <VGroup gap="none">
+      <VGroup ref={nav.popupRef} gap="none">
         <Group pad={["sm", "md"]} align="center" justify="between" gap="xs" noShrink>
           <Text isBold size="sm">
             Servers
@@ -100,6 +113,7 @@ export const ServerSelector = ({
             <Button
               kind="ghost"
               size="xs"
+              tabIndex={-1}
               isPending={serversLoading}
               ariaLabel="Refresh servers"
               onClick={onRefresh}
@@ -127,8 +141,9 @@ export const ServerSelector = ({
         )}
 
         <VGroup pad="xs" gap="xs">
-          {servers.map((srv) => {
+          {servers.map((srv, idx) => {
             const isActive = srv.id === serverId;
+            const isHighlighted = idx === nav.activeIdx;
             const srvConnecting = srv.status === "connecting";
             const srvError = srv.status === "error";
             return (
@@ -137,13 +152,10 @@ export const ServerSelector = ({
                   kind="ghost"
                   size="sm"
                   w="full"
-                  isSelected={isActive}
+                  isSelected={isHighlighted || (nav.activeIdx < 0 && isActive)}
                   justify="between"
                   align="center"
-                  onClick={() => {
-                    onOpenChange(false);
-                    onSelectServer(srv.id);
-                  }}
+                  onClick={() => nav.selectIndex(idx)}
                 >
                   <Group isMax min_w={0} align="center" gap="sm">
                     {srv.kind === "local" ? (

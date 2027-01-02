@@ -15,7 +15,7 @@ import {
   useMobile,
   useTheme,
 } from "vui";
-import { LOCAL_SERVER_ID, isServerDisconnected, type FsEntry } from "../shared/types";
+import { LOCAL_SERVER_ID, isDirEntry, isServerDisconnected, type FsEntry } from "../shared/types";
 import { canCopyClipboxTo, canMoveClipboxTo, clipboxPathsForServer } from "./clipbox";
 import { useCommandRegistry, type CommandActions } from "./commands";
 import { ActionDialogs, type DialogAction } from "./components/ActionDialogs";
@@ -84,15 +84,37 @@ function isInBlockingOverlayForPalette(e: KeyboardEvent): boolean {
   return isInOverlay(e);
 }
 
+function hasDomSelection(): boolean {
+  const sel = typeof window !== "undefined" ? window.getSelection() : null;
+  return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
+}
+
+const NAV_KEY_TARGET: Record<
+  string,
+  {
+    dir: "up" | "down" | "left" | "right" | "first" | "last";
+    expand?: boolean;
+    paged?: boolean;
+  }
+> = {
+  up: { dir: "up" },
+  down: { dir: "down" },
+  left: { dir: "left" },
+  right: { dir: "right" },
+  home: { dir: "first" },
+  end: { dir: "last" },
+  pageup: { dir: "up", paged: true },
+  pagedown: { dir: "down", paged: true },
+  "shift+up": { dir: "up", expand: true },
+  "shift+down": { dir: "down", expand: true },
+  "shift+home": { dir: "first", expand: true },
+  "shift+end": { dir: "last", expand: true },
+  "shift+pageup": { dir: "up", expand: true, paged: true },
+  "shift+pagedown": { dir: "down", expand: true, paged: true },
+};
+
 function isNavKey(hotkey: string): boolean {
-  return (
-    hotkey === "up" ||
-    hotkey === "down" ||
-    hotkey === "left" ||
-    hotkey === "right" ||
-    hotkey === "shift+up" ||
-    hotkey === "shift+down"
-  );
+  return Object.hasOwn(NAV_KEY_TARGET, hotkey);
 }
 
 function isInColumnsContext(target: EventTarget | null): boolean {
@@ -111,18 +133,72 @@ function isSpaceContext(target: EventTarget | null): boolean {
 }
 
 const NAV_AND_ACTION_KEYS = [
-  "down",
-  "up",
-  "right",
-  "left",
-  "shift+down",
-  "shift+up",
+  ...Object.keys(NAV_KEY_TARGET),
+  "enter",
   "space",
   "slash",
   "backspace",
   "delete",
+  "mod+backspace",
   "escape",
 ];
+
+const COMMAND_HOTKEYS: Record<string, string | readonly string[]> = {
+  "mod+slash": "global.go-root",
+  "mod+u": "global.upload",
+  "mod+alt+n": "global.new-folder",
+  "mod+alt+shift+n": "global.new-file",
+  "mod+b": "global.open-favorites",
+  "mod+shift+x": "global.open-clipbox",
+  "mod+shift+backspace": "global.clear-clipbox",
+  "mod+alt+s": "global.open-servers",
+  "mod+alt+a": "global.open-activities",
+  "mod+alt+r": "global.refresh",
+  "mod+alt+1": "global.sort-name",
+  "mod+alt+2": "global.sort-mtime",
+  "mod+alt+3": "global.sort-size",
+  "mod+alt+4": "global.toggle-sort-dir",
+  "mod+d": ["selected.duplicate", "focused.duplicate"],
+  "mod+shift+e": ["selected.rename", "focused.rename"],
+  "mod+shift+d": ["selected.download", "focused.download", "global.download-folder"],
+  "mod+shift+z": ["selected.compress", "focused.compress"],
+  "mod+alt+z": ["selected.unzip", "focused.unzip"],
+  "mod+alt+c": ["selected.copy-path", "focused.copy-path", "global.copy-folder-path"],
+  "mod+shift+s": [
+    "selected.toggle-favorites",
+    "focused.toggle-favorites",
+    "global.toggle-favorite-folder",
+  ],
+  "mod+i": ["selected.info", "focused.info", "global.folder-info", "global.close-inspector"],
+};
+const COMMAND_HOTKEY_KEYS = Object.keys(COMMAND_HOTKEYS);
+
+function getActivePageStep(): number {
+  const entry = document.querySelector<HTMLElement>(
+    "[data-io-columns] button[data-io-entry][data-io-focused]",
+  );
+  const viewport = entry?.closest<HTMLElement>(".scroll-area-viewport");
+  if (!entry || !viewport) return 10;
+  return Math.max(1, Math.floor(viewport.clientHeight / Math.max(entry.offsetHeight + 4, 24)) - 1);
+}
+
+function focusActiveColumnEntry(): void {
+  const target =
+    document.querySelector<HTMLElement>(
+      "[data-io-columns] button[data-io-entry][data-io-focused]",
+    ) ??
+    document.querySelector<HTMLElement>('[data-io-columns] button[data-io-entry][tabindex="0"]');
+  target?.focus({ preventScroll: true });
+}
+
+function focusInspector(): void {
+  const target =
+    document.querySelector<HTMLElement>("[data-io-inspector] .scroll-area-viewport") ??
+    document.querySelector<HTMLElement>("[data-io-inspector]");
+  if (!target) return;
+  if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+}
 
 interface WorkspaceProps {
   workspace: ReturnType<typeof useWorkspace>;
@@ -319,6 +395,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     [effectiveActiveColIdx, visibleEntriesByCol],
   );
   const effectiveFilter = isMobile ? mobileView.filter : filter;
+  const effectiveFocused = isMobile ? mobileView.focused : focused;
   const effectiveSelectedEntries = isMobile
     ? mobileView.batchSelectedEntries
     : batchSelectedEntries;
@@ -384,6 +461,10 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
         setClipboxOpen(true);
       },
       openActivities: () => setActivitiesOpen(true),
+      openServers: () => {
+        void sessionActions.refreshServers();
+        setServersOpen(true);
+      },
       clearClipbox: clipboxActions.clearClipbox,
       switchServer: (id) => void sessionActions.switchServer(id),
       reconnectServer: () => void sessionActions.reconnectServer(),
@@ -417,16 +498,16 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       activeColumn: effectiveActiveColumn,
       activeColIdx: effectiveActiveColIdx,
       nextColumnPath: isMobile ? undefined : nextColumnPath,
-      batchSelectedEntries: isMobile ? mobileView.batchSelectedEntries : batchSelectedEntries,
+      batchSelectedEntries: effectiveSelectedEntries,
       favorites: favorites.items,
       favoritePaths: favorites.paths,
       clipbox: clipbox.items,
       activitiesCount: activities.length,
       showHidden: prefs.showHidden,
       sortDir: prefs.sortDir,
-      filter: isMobile ? mobileView.filter : filter,
+      filter: effectiveFilter,
       inspectFolder,
-      focused: isMobile ? mobileView.focused : focused,
+      focused: effectiveFocused,
       selectedPaths: isMobile ? mobileView.selectedPaths : selectedPaths,
       canSelectAll,
       inspectorFull: isInspectorFull,
@@ -525,6 +606,55 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
   );
 
   useHotkeys(
+    ["mod+c", "mod+v", "mod+alt+v"],
+    (ev, { hotkey }) => {
+      if (ev.repeat) return;
+      if (hotkey === "mod+c") {
+        const targets = (
+          effectiveSelectedEntries.length > 0
+            ? effectiveSelectedEntries
+            : effectiveFocused
+              ? [effectiveFocused]
+              : []
+        ).filter((e) => e.path !== "/");
+        if (targets.length > 0) clipboxActions.toggleClipbox(serverId, targets, true);
+        return;
+      }
+      commands.run(
+        hotkey === "mod+alt+v" ? "global.move-clipbox-here" : "global.copy-clipbox-here",
+      );
+    },
+    {
+      enabled:
+        columns.length > 0 &&
+        !isServerBlocked &&
+        !overlayOpen &&
+        !isInspectorFull &&
+        (!isMobile || !inspectorEntry),
+      preventDefault: true,
+      ignoreEventWhen: (ev) =>
+        isInOverlay(ev) ||
+        isInspectorTarget(ev.target) ||
+        (ev.code === "KeyC" && hasDomSelection()) ||
+        ev.defaultPrevented,
+    },
+  );
+
+  useHotkeys(
+    COMMAND_HOTKEY_KEYS,
+    (ev, { hotkey }) => {
+      if (ev.repeat) return;
+      const target = COMMAND_HOTKEYS[hotkey];
+      if (target) commands.run(target);
+    },
+    {
+      enabled: columns.length > 0 && !isServerBlocked && !overlayOpen,
+      preventDefault: true,
+      ignoreEventWhen: (ev) => isInOverlay(ev) || ev.defaultPrevented,
+    },
+  );
+
+  useHotkeys(
     "mod+enter",
     (ev) => {
       if (ev.repeat) return;
@@ -564,44 +694,71 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
     ignoreEvent: isInOverlay,
   });
 
+  const shouldHandleNavAction = (ev: KeyboardEvent, hotkey: string): boolean => {
+    if (hotkey === "space" || hotkey === "enter") return isSpaceContext(ev.target);
+    if (isNavKey(hotkey)) return isInColumnsContext(ev.target);
+    if (hotkey === "backspace" || hotkey === "delete" || hotkey === "mod+backspace") {
+      if (hotkey === "backspace" && navActions.getActiveFilter().length > 0) return false;
+      return !isInspectorTarget(ev.target);
+    }
+    return true;
+  };
+
   useHotkeys(
     NAV_AND_ACTION_KEYS,
     (ev, { hotkey }) => {
-      if (isNavKey(hotkey) && !isInColumnsContext(ev.target)) return;
-      if (hotkey === "space" && !isSpaceContext(ev.target)) return;
+      if (!shouldHandleNavAction(ev, hotkey)) return;
       const focusAfterNav =
         ev.target instanceof Element && Boolean(ev.target.closest("[data-io-entry]"));
+      const stepNav = (
+        dir: "up" | "down" | "left" | "right" | "first" | "last",
+        expand = false,
+        step = 1,
+      ) => {
+        navFocusSeqRef.current += 1;
+        const nextPath = navActions.moveFocus(dir, expand, step);
+        if (nextPath && focusAfterNav) pendingFocusPathRef.current = nextPath;
+      };
 
-      if (hotkey === "up" || hotkey === "down" || hotkey === "left" || hotkey === "right") {
-        navFocusSeqRef.current += 1;
-        const nextPath = navActions.moveFocus(hotkey);
-        if (nextPath && focusAfterNav) pendingFocusPathRef.current = nextPath;
-      } else if (hotkey === "shift+up" || hotkey === "shift+down") {
-        navFocusSeqRef.current += 1;
-        const nextPath = navActions.moveFocus(hotkey === "shift+up" ? "up" : "down", true);
-        if (nextPath && focusAfterNav) pendingFocusPathRef.current = nextPath;
+      const nav = NAV_KEY_TARGET[hotkey];
+      if (nav) {
+        stepNav(nav.dir, nav.expand, nav.paged ? getActivePageStep() : 1);
+        return;
+      }
+
+      if (hotkey === "enter") {
+        if (ev.repeat) return;
+        if (!focused) {
+          stepNav("down");
+        } else if (isDirEntry(focused)) {
+          if (nextColumnPath === focused.path) stepNav("right");
+          else if (activeContext.colIdx >= 0) selectEntry(focused, activeContext.colIdx, "single");
+        } else if (selectedPaths.length > 1 && activeContext.colIdx >= 0) {
+          selectEntry(focused, activeContext.colIdx, "single");
+        } else {
+          focusInspector();
+        }
       } else if (hotkey === "space") {
         if (!ev.repeat) navActions.toggleFocusedSelection();
       } else if (hotkey === "slash") {
         commands.run("global.search");
-      } else if (hotkey === "backspace" || hotkey === "delete") {
-        if (hotkey === "backspace" && navActions.getActiveFilter().length > 0) return;
-        commands.run("selected.delete");
+      } else if (hotkey === "backspace" || hotkey === "delete" || hotkey === "mod+backspace") {
+        commands.run(["selected.delete", "focused.delete"]);
       } else if (hotkey === "escape") {
-        void (
-          commands.run("global.clear-filter") ||
-          commands.run("global.close-inspector") ||
-          commands.run("global.clear-selection")
-        );
+        const ran = commands.run([
+          "global.clear-filter",
+          "global.close-inspector",
+          "global.clear-selection",
+        ]);
+        if (!ran && !isInColumnsContext(ev.target)) {
+          focusActiveColumnEntry();
+        }
       }
     },
     {
       enabled:
         !isMobile && !isInspectorFull && !isServerBlocked && !overlayOpen && columns.length > 0,
-      preventDefault: (ev, { hotkey }) =>
-        hotkey === "space"
-          ? isSpaceContext(ev.target)
-          : !isNavKey(hotkey) || isInColumnsContext(ev.target),
+      preventDefault: (ev, { hotkey }) => shouldHandleNavAction(ev, hotkey),
       ignoreEventWhen: (ev) => isInOverlay(ev) || ev.defaultPrevented,
     },
   );
@@ -627,6 +784,7 @@ function Workspace({ workspace, activitiesState, isMobile }: WorkspaceProps) {
       folderItemCount={inspectedFolderCount}
       isMobile={isMobile}
       isFull={isInspectorFull}
+      hotkeysEnabled={!overlayOpen && !isServerBlocked}
       onToggleFull={!isMobile ? toggleInspectorFull : undefined}
       onBack={isMobile && mobileUpTarget ? handleMobileBack : undefined}
       getCommands={getInspectorCommands}

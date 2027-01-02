@@ -123,7 +123,7 @@ export const TopBar = ({
           </Button>
         }
       >
-        <MenuItem onClick={() => runCommand("global.refresh")}>
+        <MenuItem kbd={COMMAND_KBDS.refresh} onClick={() => runCommand("global.refresh")}>
           <IconRefresh size="xs" />
           Refresh
         </MenuItem>
@@ -134,14 +134,21 @@ export const TopBar = ({
 
         <MenuRadioGroup value={sortBy} onValueChange={(v) => runCommand(`global.sort-${v}`)}>
           <VGroup>
-            <MenuRadioItem value="name">Sort by name</MenuRadioItem>
-            <MenuRadioItem value="mtime">Sort by modified</MenuRadioItem>
-            <MenuRadioItem value="size">Sort by size</MenuRadioItem>
+            <MenuRadioItem value="name" kbd={COMMAND_KBDS.sortName}>
+              Sort by name
+            </MenuRadioItem>
+            <MenuRadioItem value="mtime" kbd={COMMAND_KBDS.sortMtime}>
+              Sort by modified
+            </MenuRadioItem>
+            <MenuRadioItem value="size" kbd={COMMAND_KBDS.sortSize}>
+              Sort by size
+            </MenuRadioItem>
           </VGroup>
         </MenuRadioGroup>
 
         <MenuCheckboxItem
           checked={sortDir === "desc"}
+          kbd={COMMAND_KBDS.toggleSortDir}
           onCheckedChange={() => runCommand("global.toggle-sort-dir")}
         >
           Descending

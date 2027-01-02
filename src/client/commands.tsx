@@ -79,6 +79,33 @@ export const COMMAND_KBDS = {
   toggleHidden: "⌘.",
   delete: "⌫",
   escape: "Esc",
+  goRoot: "⌘/",
+  newFolder: "⌘⌥N",
+  newFile: "⌘⌥⇧N",
+  upload: "⌘U",
+  folderInfo: "⌘I",
+  toggleFavorite: "⌘⇧S",
+  download: "⌘⇧D",
+  copyClipboxHere: "⌘V",
+  moveClipboxHere: "⌘⌥V",
+  copyPath: "⌘⌥C",
+  refresh: "⌘⌥R",
+  sortName: "⌘⌥1",
+  sortMtime: "⌘⌥2",
+  sortSize: "⌘⌥3",
+  toggleSortDir: "⌘⌥4",
+  openFavorites: "⌘B",
+  openClipbox: "⌘⇧X",
+  clearClipbox: "⌘⇧⌫",
+  openActivities: "⌘⌥A",
+  openServers: "⌘⌥S",
+  rename: "⌘⇧E",
+  duplicate: "⌘D",
+  compress: "⌘⇧Z",
+  unzip: "⌘⌥Z",
+  stageClipbox: "⌘C",
+  editFile: "⌘E",
+  toggleMarkdown: "⌘⇧V",
 } as const;
 
 export type CommandScope = "global" | "focused" | "selected" | "favorite";
@@ -130,6 +157,7 @@ export interface CommandActions {
   openFavorites: () => void;
   openClipbox: () => void;
   openActivities?: () => void;
+  openServers?: () => void;
   clearClipbox: () => void;
   switchServer?: (id: string) => void;
   reconnectServer?: () => void;
@@ -185,6 +213,7 @@ function clipboxDestinationCommands(
       label: "Copy Clipbox Here",
       icon: <IconCopy size="xs" />,
       hint,
+      kbd: scope === "global" ? COMMAND_KBDS.copyClipboxHere : undefined,
       keywords: ["paste", "clipbox", "copy"],
       run: () => applyClipbox("copy", destDir),
     });
@@ -197,6 +226,7 @@ function clipboxDestinationCommands(
       label: "Move Clipbox Here",
       icon: <IconArrowRight size="xs" />,
       hint,
+      kbd: scope === "global" ? COMMAND_KBDS.moveClipboxHere : undefined,
       keywords: ["paste", "clipbox", "move", "cut"],
       run: () => applyClipbox("move", destDir),
     });
@@ -227,6 +257,7 @@ export function createFolderCommands(
       label: "New Folder",
       icon: <IconFolderPlus size="xs" />,
       hint: colHint,
+      kbd: COMMAND_KBDS.newFolder,
       keywords: ["mkdir", "create folder", "directory"],
       run: () => actions.openDialog({ kind: "mkdir", dirPath: column.path }),
     },
@@ -237,6 +268,7 @@ export function createFolderCommands(
       label: "New File",
       icon: <IconFilePlus size="xs" />,
       hint: colHint,
+      kbd: COMMAND_KBDS.newFile,
       keywords: ["touch", "create file"],
       run: () => actions.openDialog({ kind: "touch", dirPath: column.path }),
     },
@@ -247,6 +279,7 @@ export function createFolderCommands(
       label: "Upload Files",
       icon: <IconCloudUpload size="xs" />,
       hint: colHint,
+      kbd: COMMAND_KBDS.upload,
       keywords: ["import", "add files"],
       immediate: true,
       run: () => actions.requestUpload(column.path),
@@ -273,6 +306,7 @@ export function createFolderCommands(
       label: "Folder Info",
       icon: <IconCircleInfo size="xs" />,
       hint: colHint,
+      kbd: COMMAND_KBDS.folderInfo,
       keywords: ["inspect", "metadata", "permissions", "stats"],
       run: () => actions.inspectFolder(column.path),
     });
@@ -287,6 +321,7 @@ export function createFolderCommands(
       menuLabel: colFavorited ? "Remove from Favorites" : "Add to Favorites",
       icon: colFavorited ? <IconStarMinus size="xs" /> : <IconStarPlus size="xs" />,
       hint: colHint,
+      kbd: COMMAND_KBDS.toggleFavorite,
       keywords: ["star", "bookmark", "favorite"],
       run: () => actions.toggleFavorites([column.path], !colFavorited),
     });
@@ -301,6 +336,7 @@ export function createFolderCommands(
       menuLabel: "Download .zip",
       icon: <IconFolderDownload size="xs" />,
       hint: colHint,
+      kbd: COMMAND_KBDS.download,
       keywords: ["archive", "zip", "export"],
       run: () => actions.downloadArchive([column.path]),
     });
@@ -327,6 +363,7 @@ export function createFolderCommands(
     menuLabel: "Copy Path",
     icon: <IconCopy size="xs" />,
     hint: colHint,
+    kbd: COMMAND_KBDS.copyPath,
     keywords: ["clipboard", "pwd", "location"],
     run: () => copy(column.path, "path"),
   });
@@ -450,6 +487,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       section: "view",
       label: "Refresh",
       icon: <IconRefresh size="xs" />,
+      kbd: COMMAND_KBDS.refresh,
       keywords: ["reload", "sync"],
       run: actions.refresh,
     },
@@ -470,6 +508,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       section: "sort",
       label: "Sort by Name",
       icon: <IconSortAlphaAscending size="xs" />,
+      kbd: COMMAND_KBDS.sortName,
       keywords: ["order", "alphabetical"],
       run: () => actions.setSortBy("name"),
     },
@@ -479,6 +518,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       section: "sort",
       label: "Sort by Modified",
       icon: <IconSortDateDescending size="xs" />,
+      kbd: COMMAND_KBDS.sortMtime,
       keywords: ["order", "date", "time", "recent"],
       run: () => actions.setSortBy("mtime"),
     },
@@ -488,6 +528,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       section: "sort",
       label: "Sort by Size",
       icon: <IconSortNumDescending size="xs" />,
+      kbd: COMMAND_KBDS.sortSize,
       keywords: ["order", "bytes"],
       run: () => actions.setSortBy("size"),
     },
@@ -498,6 +539,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       label: sortDir === "desc" ? "Sort Ascending" : "Sort Descending",
       menuLabel: "Descending",
       icon: <IconSortArrows size="xs" />,
+      kbd: COMMAND_KBDS.toggleSortDir,
       keywords: ["reverse", "order", "ascending", "descending"],
       run: () => actions.setSortDir(sortDir === "desc" ? "asc" : "desc"),
     },
@@ -507,6 +549,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       section: "nav",
       label: "Open Favorites",
       icon: <IconStar size="xs" />,
+      kbd: COMMAND_KBDS.openFavorites,
       keywords: ["bookmarks", "starred"],
       run: actions.openFavorites,
     },
@@ -519,6 +562,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       section: "nav",
       label: "Go to /",
       icon: <IconFolder size="xs" />,
+      kbd: COMMAND_KBDS.goRoot,
       keywords: ["root", "home", "navigate"],
       run: () => actions.navigate("/"),
     });
@@ -533,6 +577,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
         label: "Open Clipbox",
         icon: <IconBox size="xs" />,
         hint: String(clipbox.length),
+        kbd: COMMAND_KBDS.openClipbox,
         keywords: ["clipboard", "staged"],
         run: actions.openClipbox,
       },
@@ -542,6 +587,7 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
         section: "nav",
         label: "Clear Clipbox",
         icon: <IconBoxMinus size="xs" />,
+        kbd: COMMAND_KBDS.clearClipbox,
         keywords: ["empty", "reset clipbox"],
         run: actions.clearClipbox,
       },
@@ -556,8 +602,22 @@ export function createGlobalCommands(state: CommandState, actions: CommandAction
       label: "Open Activities",
       icon: <IconChartActivity size="xs" />,
       hint: String(activitiesCount),
+      kbd: COMMAND_KBDS.openActivities,
       keywords: ["tasks", "progress", "background", "cancel"],
       run: actions.openActivities,
+    });
+  }
+
+  if (actions.openServers) {
+    commands.push({
+      id: "global.open-servers",
+      scope: "global",
+      section: "server",
+      label: "Open Servers",
+      icon: <IconServer size="xs" />,
+      kbd: COMMAND_KBDS.openServers,
+      keywords: ["server", "ssh", "hosts", "remote"],
+      run: actions.openServers,
     });
   }
 
@@ -661,6 +721,7 @@ function createEntryCommands(
         menuLabel: "Info",
         icon: <IconCircleInfo size="xs" />,
         hint,
+        kbd: scope === "selected" ? COMMAND_KBDS.folderInfo : undefined,
         keywords: ["inspect", "metadata", "permissions"],
         run: () => actions.inspectFolder(entry.path),
       });
@@ -674,6 +735,7 @@ function createEntryCommands(
     label: toggleCollectionLabel("Favorites", targetEntries.length, allFavorited),
     icon: allFavorited ? <IconStarMinus size="xs" /> : <IconStarPlus size="xs" />,
     hint: isBatch ? undefined : hint,
+    kbd: scope === "selected" ? COMMAND_KBDS.toggleFavorite : undefined,
     keywords: ["star", "bookmark", "favorite"],
     run: () =>
       actions.toggleFavorites(
@@ -696,6 +758,7 @@ function createEntryCommands(
           : "Download",
       icon: isArchive ? <IconFolderDownload size="xs" /> : <IconDownload size="xs" />,
       hint: isBatch ? undefined : hint,
+      kbd: scope === "selected" ? COMMAND_KBDS.download : undefined,
       keywords: ["export", "save", "zip"],
       run: () =>
         isArchive
@@ -712,6 +775,7 @@ function createEntryCommands(
       label: "Rename",
       icon: <IconPencil size="xs" />,
       hint,
+      kbd: scope === "selected" ? COMMAND_KBDS.rename : undefined,
       keywords: ["move", "edit name"],
       run: () => actions.openDialog({ kind: "rename", entry }),
     });
@@ -724,6 +788,7 @@ function createEntryCommands(
     label: isBatch ? `Duplicate ${targetEntries.length} items` : "Duplicate",
     icon: <IconDuplicate size="xs" />,
     hint: isBatch ? undefined : hint,
+    kbd: scope === "selected" ? COMMAND_KBDS.duplicate : undefined,
     keywords: ["clone", "copy"],
     run: () => actions.duplicate(targetEntries),
   });
@@ -736,6 +801,7 @@ function createEntryCommands(
       label: "Compress to zip",
       icon: <IconFileZip size="xs" />,
       hint: isBatch ? undefined : hint,
+      kbd: scope === "selected" ? COMMAND_KBDS.compress : undefined,
       keywords: ["archive", "zip", "compress"],
       run: () => actions.compress(targetEntries),
     });
@@ -749,6 +815,7 @@ function createEntryCommands(
       label: "Unzip",
       icon: <IconArchiveExport size="xs" />,
       hint: isBatch ? undefined : hint,
+      kbd: scope === "selected" ? COMMAND_KBDS.unzip : undefined,
       keywords: ["extract", "unzip", "archive", "zip"],
       run: () => actions.unzip(targetEntries),
     });
@@ -762,6 +829,7 @@ function createEntryCommands(
       label: toggleCollectionLabel("Clipbox", nonRootEntries.length, allInClipbox),
       icon: allInClipbox ? <IconBoxMinus size="xs" /> : <IconBoxPlus size="xs" />,
       hint: isBatch ? undefined : hint,
+      kbd: scope === "selected" && !allInClipbox ? COMMAND_KBDS.stageClipbox : undefined,
       keywords: ["cut", "copy", "clipboard", "stage"],
       run: () => actions.toggleClipbox(nonRootEntries, !allInClipbox),
     });
@@ -774,6 +842,7 @@ function createEntryCommands(
     label: isBatch ? `Copy ${targetEntries.length} Paths` : "Copy Path",
     icon: <IconCopy size="xs" />,
     hint: isBatch ? undefined : hint,
+    kbd: scope === "selected" ? COMMAND_KBDS.copyPath : undefined,
     keywords: ["clipboard", "location"],
     run: () => copy(targetEntries.map((e) => e.path).join("\n"), isBatch ? "paths" : "path"),
   });
@@ -951,11 +1020,21 @@ export function buildCommands(state: CommandState, actions: CommandActions) {
     favorites,
     groups,
     byId,
-    run: (id: string) => {
-      const cmd = byId.get(id);
-      if (!cmd) return false;
-      void cmd.run();
-      return true;
+    run: (id: string | readonly string[]) => {
+      if (typeof id === "string") {
+        const cmd = byId.get(id);
+        if (!cmd) return false;
+        void cmd.run();
+        return true;
+      }
+      for (const candidate of id) {
+        const cmd = byId.get(candidate);
+        if (cmd) {
+          void cmd.run();
+          return true;
+        }
+      }
+      return false;
     },
   };
 }
@@ -970,7 +1049,8 @@ export function useCommandRegistry(
 
   // Stable dispatcher: avoids rebuilding commands and re-rendering TopBar/hotkeys on navigation.
   const run = useCallback(
-    (id: string) => buildCommands(latestRef.current.state, latestRef.current.actions).run(id),
+    (id: string | readonly string[]) =>
+      buildCommands(latestRef.current.state, latestRef.current.actions).run(id),
     [],
   );
 

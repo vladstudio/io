@@ -8,12 +8,14 @@ import {
   IconFileAlert,
   IconStar,
   IconX,
+  Kbd,
   Line,
   Note,
   Popover,
   ScrollArea,
   Spinner,
   Text,
+  Tooltip,
   Truncate,
   VGroup,
   toast,
@@ -29,7 +31,7 @@ import {
 } from "../../shared/types";
 import { clipboxItemKey } from "../clipbox";
 import { EntryIcon, EntryRowLabel } from "../fileIcon";
-import { FilterIndicator, FilterInput, useTypeFilter } from "../typeFilter";
+import { FilterIndicator, FilterInput, usePopupListNav, useTypeFilter } from "../typeFilter";
 
 type ItemStatus = "ok" | "missing" | "offline";
 
@@ -52,6 +54,7 @@ interface PathListPopoverProps<T extends PathEntry> {
   onRefresh: () => void;
   onSelect: (item: T) => boolean | void;
   onRemove: (item: T) => void;
+  onFooterHotkey?: (alt: boolean) => void;
 }
 
 function isNestedOverlay(target: EventTarget | null): boolean {
@@ -79,18 +82,11 @@ const PathListPopover = <T extends PathEntry>({
   onRefresh,
   onSelect,
   onRemove,
+  onFooterHotkey,
 }: PathListPopoverProps<T>) => {
   const isMobile = useMobile();
   const [filter, setFilter] = useState("");
-  const [navIdx, setNavIdx] = useState(-1);
-  const [skipFinalFocus, setSkipFinalFocus] = useState(false);
-
-  const popupRef = useRef<HTMLDivElement>(null);
   const activeItemRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (open) setSkipFinalFocus(false);
-  }, [open]);
 
   const canFilter = items.length >= 2;
   const effectiveFilter = canFilter ? filter : "";
@@ -99,33 +95,67 @@ const PathListPopover = <T extends PathEntry>({
     [canFilter, items, effectiveFilter],
   );
 
-  const activeIdx =
-    filteredItems.length === 0
-      ? -1
-      : effectiveFilter.trim().length > 0
-        ? Math.min(Math.max(navIdx, 0), filteredItems.length - 1)
-        : Math.min(navIdx, filteredItems.length - 1);
+  const selectItem = useCallback(
+    (item: T) => {
+      if (onSelect(item) === false) return false;
+      setFilter("");
+      return true;
+    },
+    [onSelect],
+  );
 
-  const focusPopup = useCallback(() => {
-    popupRef.current?.closest<HTMLElement>('[role="dialog"]')?.focus({ preventScroll: true });
-  }, []);
+  const nav = usePopupListNav({
+    open,
+    count: filteredItems.length,
+    onOpenChange,
+    minIndex: effectiveFilter.trim().length > 0 ? 0 : -1,
+    resetOnTab: true,
+    onSelect: (idx) => selectItem(filteredItems[idx]!),
+    onKeyDown: (ev, curIdx, focusPopup) => {
+      if (isNestedOverlay(ev.target)) return true;
+
+      const mod = ev.metaKey || ev.ctrlKey;
+      if (mod && !ev.shiftKey && ev.key === "Enter" && onFooterHotkey) {
+        ev.preventDefault();
+        onFooterHotkey(ev.altKey);
+        return true;
+      }
+
+      const removeSelected =
+        curIdx >= 0 &&
+        filteredItems[curIdx] &&
+        ((mod && !ev.altKey && !ev.shiftKey && ev.key === "Backspace") ||
+          (!ev.ctrlKey &&
+            !ev.metaKey &&
+            !ev.altKey &&
+            (ev.key === "Backspace" || ev.key === "Delete") &&
+            effectiveFilter.length === 0));
+
+      if (removeSelected) {
+        ev.preventDefault();
+        onRemove(filteredItems[curIdx]!);
+        if (!isMobile) focusPopup();
+        return true;
+      }
+      return false;
+    },
+  });
+
+  const { activeIdx, setNavIdx, focusPopup, selectIndex, popupRef, finalFocus } = nav;
 
   useEffect(() => {
     if (!open || !canFilter) setFilter("");
   }, [open, canFilter]);
 
   useEffect(() => {
-    if (!open) {
-      setNavIdx(-1);
-      return;
-    }
+    if (!open) return;
     if (effectiveFilter.trim().length > 0) {
       setNavIdx(0);
       if (!isMobile) focusPopup();
     } else {
       setNavIdx(-1);
     }
-  }, [effectiveFilter, open, focusPopup, isMobile]);
+  }, [effectiveFilter, open, focusPopup, isMobile, setNavIdx]);
 
   useEffect(() => {
     if (activeIdx >= 0) activeItemRef.current?.scrollIntoView({ block: "nearest" });
@@ -138,53 +168,6 @@ const PathListPopover = <T extends PathEntry>({
     ignoreEvent: (ev) => isNestedOverlay(ev.target),
   });
 
-  const selectItem = useCallback(
-    (item: T) => {
-      if (onSelect(item) === false) return;
-      setSkipFinalFocus(true);
-      onOpenChange(false);
-      setFilter("");
-      setNavIdx(-1);
-    },
-    [onOpenChange, onSelect],
-  );
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-      if (isNestedOverlay(ev.target)) return;
-
-      if (ev.key === "Tab") {
-        setNavIdx(-1);
-        return;
-      }
-      if (filteredItems.length === 0) return;
-
-      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-        ev.preventDefault();
-        focusPopup();
-        setNavIdx((prev) => {
-          if (ev.key === "ArrowDown") {
-            return prev < 0 ? 0 : Math.min(prev + 1, filteredItems.length - 1);
-          }
-          return prev <= 0 ? 0 : prev - 1;
-        });
-      } else if (ev.key === "Enter" && activeIdx >= 0) {
-        if (ev.target instanceof Element && ev.target.closest("button")) {
-          return;
-        }
-        const target = filteredItems[activeIdx];
-        if (target) {
-          ev.preventDefault();
-          selectItem(target);
-        }
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, filteredItems, activeIdx, focusPopup, selectItem]);
-
   const handleOpenChange = (
     nextOpen: boolean,
     details?: { reason?: string; cancel?: () => void },
@@ -196,10 +179,7 @@ const PathListPopover = <T extends PathEntry>({
     }
     onOpenChange(nextOpen);
     if (nextOpen) onRefresh();
-    else {
-      setFilter("");
-      setNavIdx(-1);
-    }
+    else setFilter("");
   };
 
   return (
@@ -208,7 +188,7 @@ const PathListPopover = <T extends PathEntry>({
       align="start"
       side="bottom"
       ariaLabel={title}
-      finalFocus={skipFinalFocus ? false : undefined}
+      finalFocus={finalFocus}
       cardProps={{ w: { md: 18, sm: 16 }, pad: "none", gap: "none" }}
       trigger={trigger}
     >
@@ -303,7 +283,7 @@ const PathListPopover = <T extends PathEntry>({
                         min_w={0}
                         justify="between"
                         align="center"
-                        onClick={() => selectItem(item)}
+                        onClick={() => selectIndex(idx)}
                       >
                         <Group isMax min_w={0} align="center" gap="sm">
                           {item.entry ? (
@@ -484,6 +464,16 @@ export const ClipboxPopover = ({
         onNavigate(item.path);
       }}
       onRemove={(item) => onRemove(item.serverId, item.path)}
+      onFooterHotkey={
+        hasPasteActions
+          ? (alt) => {
+              const mode = alt ? "move" : "copy";
+              if (!(alt ? canMoveHere : canCopyHere)) return;
+              props.onOpenChange(false);
+              onApplyClipbox!(mode, destDir!);
+            }
+          : undefined
+      }
       removeAriaLabel={(item) => `Remove ${item.name} from clipbox`}
       footer={
         hasPasteActions ? (
@@ -499,28 +489,44 @@ export const ClipboxPopover = ({
               </Group>
               <Group gap="xs" noShrink>
                 {canCopyHere && (
-                  <Button
-                    kind="bordered"
-                    size="xs"
-                    onClick={() => {
-                      props.onOpenChange(false);
-                      onApplyClipbox!("copy", destDir!);
-                    }}
+                  <Tooltip
+                    content={
+                      <>
+                        Copy here <Kbd>⌘↵</Kbd>
+                      </>
+                    }
                   >
-                    Copy here
-                  </Button>
+                    <Button
+                      kind="bordered"
+                      size="xs"
+                      onClick={() => {
+                        props.onOpenChange(false);
+                        onApplyClipbox!("copy", destDir!);
+                      }}
+                    >
+                      Copy here
+                    </Button>
+                  </Tooltip>
                 )}
                 {canMoveHere && (
-                  <Button
-                    kind="primary"
-                    size="xs"
-                    onClick={() => {
-                      props.onOpenChange(false);
-                      onApplyClipbox!("move", destDir!);
-                    }}
+                  <Tooltip
+                    content={
+                      <>
+                        Move here <Kbd>⌘⌥↵</Kbd>
+                      </>
+                    }
                   >
-                    Move here
-                  </Button>
+                    <Button
+                      kind="primary"
+                      size="xs"
+                      onClick={() => {
+                        props.onOpenChange(false);
+                        onApplyClipbox!("move", destDir!);
+                      }}
+                    >
+                      Move here
+                    </Button>
+                  </Tooltip>
                 )}
               </Group>
             </Group>

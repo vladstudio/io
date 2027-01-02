@@ -683,8 +683,9 @@ export function createNavigationController(deps: {
   };
 
   const moveFocus = (
-    direction: "up" | "down" | "left" | "right",
+    direction: "up" | "down" | "left" | "right" | "first" | "last",
     expand = false,
+    step = 1,
   ): string | null => {
     const cur = store.get();
     const colIdx = activeColIdx(cur);
@@ -693,15 +694,26 @@ export function createNavigationController(deps: {
 
     const focusedPath = cursor.focusedPath;
     const entries = visibleEntries(col, cur);
-    if (direction === "up" || direction === "down") {
+    if (
+      direction === "up" ||
+      direction === "down" ||
+      direction === "first" ||
+      direction === "last"
+    ) {
       if (entries.length === 0) return null;
       const rowIdx = focusedPath ? entries.findIndex((e) => e.path === focusedPath) : -1;
       const nextIdx =
-        direction === "down"
-          ? rowIdx === -1
-            ? 0
-            : Math.min(rowIdx + 1, entries.length - 1)
-          : Math.max(rowIdx - 1, 0);
+        direction === "first"
+          ? 0
+          : direction === "last"
+            ? entries.length - 1
+            : direction === "down"
+              ? rowIdx === -1
+                ? 0
+                : Math.min(rowIdx + step, entries.length - 1)
+              : rowIdx === -1
+                ? 0
+                : Math.max(rowIdx - step, 0);
       const target = entries[nextIdx]!;
       const selection = expand
         ? expandShiftSelection(

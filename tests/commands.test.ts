@@ -58,6 +58,7 @@ function makeRecorder() {
     openFavorites: () => calls.push(["openFavorites"]),
     openClipbox: () => calls.push(["openClipbox"]),
     openActivities: () => calls.push(["openActivities"]),
+    openServers: () => calls.push(["openServers"]),
     clearClipbox: () => calls.push(["clearClipbox"]),
     copy: (text, label) => calls.push(["copy", text, label]),
     download: (url) => calls.push(["download", url]),
@@ -115,25 +116,52 @@ describe("command registry", () => {
 
     expect(commands.byId.get("global.search")?.kbd).toBe(COMMAND_KBDS.search);
     expect(commands.byId.get("global.toggle-hidden")?.kbd).toBe("⌘.");
+    expect(commands.byId.get("global.go-root")?.kbd).toBe(COMMAND_KBDS.goRoot);
+    expect(commands.byId.get("global.new-folder")?.kbd).toBe(COMMAND_KBDS.newFolder);
+    expect(commands.byId.get("global.new-file")?.kbd).toBe(COMMAND_KBDS.newFile);
     expect(commands.byId.get("global.upload")?.immediate).toBe(true);
+    expect(commands.byId.get("global.upload")?.kbd).toBe(COMMAND_KBDS.upload);
+    expect(commands.byId.get("global.open-favorites")?.kbd).toBe(COMMAND_KBDS.openFavorites);
+    expect(commands.byId.get("global.open-servers")?.kbd).toBe(COMMAND_KBDS.openServers);
+    expect(commands.byId.get("selected.rename")?.kbd).toBe(COMMAND_KBDS.rename);
+    expect(commands.byId.get("selected.duplicate")?.kbd).toBe(COMMAND_KBDS.duplicate);
+    expect(commands.byId.get("selected.copy-path")?.kbd).toBe(COMMAND_KBDS.copyPath);
+    expect(commands.byId.get("selected.toggle-clipbox")?.kbd).toBe(COMMAND_KBDS.stageClipbox);
     expect(commands.byId.get("selected.delete")?.kbd).toBe(COMMAND_KBDS.delete);
 
     expect(commands.run("global.search")).toBe(true);
-    expect(commands.run("selected.delete")).toBe(true);
+    expect(commands.run("global.open-servers")).toBe(true);
+    expect(commands.run(["nonexistent.id", "selected.delete", "global.refresh"])).toBe(true);
     expect(commands.run("selected.download")).toBe(true);
     expect(commands.run("global.download-folder")).toBe(true);
     expect(commands.run("selected.copy-path")).toBe(true);
     expect(commands.run("global.copy-folder-path")).toBe(true);
     expect(commands.run("nonexistent.id")).toBe(false);
+    expect(commands.run(["nonexistent.a", "nonexistent.b"])).toBe(false);
 
     expect(calls).toEqual([
       ["openSearch", "/src"],
+      ["openServers"],
       ["openDialog", { kind: "delete", entries: [file] }],
       ["download", "/api/file?path=%2Fsrc%2Fapp.ts&download=1"],
       ["downloadArchive", ["/src"]],
       ["copy", "/src/app.ts", "path"],
       ["copy", "/src", "path"],
     ]);
+
+    // Staged clipbox item hides stage hotkey hint on Remove from Clipbox
+    const stagedCmds = buildCommands(
+      makeState({
+        activeColumn: col,
+        activeColIdx: 1,
+        batchSelectedEntries: [file],
+        clipbox: [{ serverId: "local", path: file.path }],
+        focused: file,
+        selectedPaths: [file.path],
+      }),
+      actions,
+    );
+    expect(stagedCmds.byId.get("selected.toggle-clipbox")?.kbd).toBeUndefined();
   });
 
   test("routes folder/batch downloads via downloadArchive and shows Open Activities when active", () => {
@@ -392,6 +420,9 @@ describe("command registry", () => {
     expect(multiCmds.byId.get("focused.info")?.label).toBe("Focused Folder Info");
     expect(multiCmds.byId.get("focused.open")).toBeUndefined();
     expect(multiCmds.byId.get("focused.delete")?.kbd).toBeUndefined();
+    expect(multiCmds.byId.get("focused.rename")?.kbd).toBeUndefined();
+    expect(multiCmds.byId.get("focused.duplicate")?.kbd).toBeUndefined();
+    expect(multiCmds.byId.get("focused.copy-path")?.kbd).toBeUndefined();
 
     const multiGroups = multiCmds.groups;
     expect(multiGroups.map((g) => g.id)).toEqual(["selected", "focused", "global"]);

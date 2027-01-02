@@ -1,5 +1,6 @@
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useRef, useState, type ReactNode } from "react";
+import { useHotkeys } from "react-hotkeys-hook";
 import {
   AlertDialog,
   Badge,
@@ -149,6 +150,7 @@ interface InspectorColumnProps {
   folderItemCount?: number;
   isMobile?: boolean;
   isFull?: boolean;
+  hotkeysEnabled?: boolean;
   onToggleFull?: () => void;
   onBack?: () => void;
   getCommands?: () => Command[];
@@ -161,6 +163,7 @@ export const InspectorColumn = ({
   folderItemCount,
   isMobile = false,
   isFull = false,
+  hotkeysEnabled = true,
   onToggleFull,
   onBack,
   getCommands,
@@ -334,8 +337,48 @@ export const InspectorColumn = ({
   const canEdit = Boolean(preview && !preview.binary && !preview.truncated);
   const mediaSrc = fileUrl(entry.path, false, entry.mtimeMs, serverId);
 
+  useHotkeys(
+    ["mod+e", "mod+shift+v"],
+    (ev, { hotkey }) => {
+      if (ev.repeat) return;
+      if (hotkey === "mod+e") startEdit();
+      else if (previewKind === "markdown") setRawMarkdown((prev) => !prev);
+    },
+    {
+      enabled: hotkeysEnabled && !editing && canEdit,
+      preventDefault: (_, { hotkey }) => hotkey === "mod+e" || previewKind === "markdown",
+      ignoreEventWhen: (ev) =>
+        Boolean(
+          (ev.target as HTMLElement | null)?.closest?.(
+            '[role="dialog"], [role="alertdialog"], [role="menu"]',
+          ) ||
+          document.querySelector('[role="menu"][data-open], [role="alertdialog"][data-open]') ||
+          ev.defaultPrevented,
+        ),
+    },
+  );
+
+  useHotkeys(
+    "mod+s",
+    (ev) => {
+      if (!ev.repeat) void saveEdit();
+    },
+    {
+      enabled: hotkeysEnabled && editing && !confirmDiscardOpen,
+      enableOnFormTags: ["TEXTAREA"],
+      preventDefault: true,
+    },
+  );
+
   return (
-    <VCard w={isMobile ? "full" : undefined} isMax min_h={0} pad="none" data-io-inspector="">
+    <VCard
+      w={isMobile ? "full" : undefined}
+      isMax
+      min_h={0}
+      pad="none"
+      tabIndex={-1}
+      data-io-inspector=""
+    >
       <Group pad={["sm", "md"]} align="center" justify="between" gap="sm" noShrink>
         <Group isMax min_w={0} align="center" gap="sm">
           {isMobile && onBack && (
@@ -393,7 +436,14 @@ export const InspectorColumn = ({
           ) : (
             <>
               {previewKind === "markdown" && canEdit && (
-                <Tooltip content={rawMarkdown ? "Rendered preview" : "Raw source"}>
+                <Tooltip
+                  content={
+                    <>
+                      {rawMarkdown ? "Rendered preview" : "Raw source"}{" "}
+                      <Kbd>{COMMAND_KBDS.toggleMarkdown}</Kbd>
+                    </>
+                  }
+                >
                   <Button
                     kind={rawMarkdown ? "default" : "ghost"}
                     size="xs"
@@ -405,7 +455,13 @@ export const InspectorColumn = ({
                 </Tooltip>
               )}
               {canEdit && (
-                <Tooltip content="Edit file">
+                <Tooltip
+                  content={
+                    <>
+                      Edit file <Kbd>{COMMAND_KBDS.editFile}</Kbd>
+                    </>
+                  }
+                >
                   <Button kind="ghost" size="xs" onClick={startEdit} ariaLabel="Edit file">
                     <IconPencil size="xs" />
                   </Button>
@@ -460,10 +516,7 @@ export const InspectorColumn = ({
               state={[draft, setDraft]}
               ariaLabel={`Edit ${entry.name}`}
               onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-                  e.preventDefault();
-                  void saveEdit();
-                } else if (e.key === "Escape") {
+                if (e.key === "Escape") {
                   e.stopPropagation();
                   requestCancelEdit();
                 }

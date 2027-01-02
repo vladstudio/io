@@ -970,4 +970,73 @@ describe("unified workspace controller", () => {
       harness.cleanup();
     }
   });
+
+  test("moveFocus supports first/last jumps, paged steps, and shift range extension", async () => {
+    const harness = setupControllerHarness("http://127.0.0.1:10101/?path=%2Fhome%2Fb.txt");
+    const entries = ["a", "b", "c", "d", "e", "f"].map((n) => makeEntry(`/home/${n}.txt`));
+
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/servers") {
+        return Promise.resolve(
+          Response.json({
+            servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
+          }),
+        );
+      }
+      if (url.startsWith("/api/columns?")) {
+        return Promise.resolve(
+          Response.json({
+            activePath: "/home/b.txt",
+            selected: entries[1]!,
+            columns: [
+              makeDir("/", [makeEntry("/home", { kind: "dir" })]),
+              makeDir("/home", entries),
+            ],
+          } satisfies ColumnsResponse),
+        );
+      }
+      if (url === "/api/favorites") {
+        return Promise.resolve(Response.json({ favorites: [] }));
+      }
+      return Promise.resolve(Response.json({ error: `Unhandled ${url}` }, { status: 404 }));
+    }) as typeof fetch;
+
+    const ctrl = createWorkspaceController({ runActivity: harness.runActivity });
+    const unmount = ctrl.mount();
+    try {
+      await expect
+        .poll(() => ctrl.nav.store.get().focused?.path, { timeout: 1000 })
+        .toBe("/home/b.txt");
+
+      // Paged step clamps cleanly and expands range with Shift
+      expect(ctrl.actions.moveFocus("down", false, 3)).toBe("/home/e.txt");
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/e.txt"]);
+
+      expect(ctrl.actions.moveFocus("up", true, 2)).toBe("/home/c.txt");
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual([
+        "/home/c.txt",
+        "/home/d.txt",
+        "/home/e.txt",
+      ]);
+
+      // Shift+End / Shift+Home jump to boundaries while extending from anchor (/home/e.txt)
+      expect(ctrl.actions.moveFocus("last", true)).toBe("/home/f.txt");
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/e.txt", "/home/f.txt"]);
+      expect(ctrl.actions.moveFocus("last", true)).toBeNull();
+
+      // Plain Home moves focus to /home/a.txt while preserving multi-selection until reset
+      expect(ctrl.actions.moveFocus("first", false)).toBe("/home/a.txt");
+      expect(ctrl.nav.store.get().focused?.path).toBe("/home/a.txt");
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/e.txt", "/home/f.txt"]);
+      expect(ctrl.actions.moveFocus("first", false)).toBeNull();
+
+      ctrl.actions.resetSelectionToFocused();
+      expect(ctrl.actions.moveFocus("last", false)).toBe("/home/f.txt");
+      expect(ctrl.nav.store.get().selection.selectedPaths).toEqual(["/home/f.txt"]);
+    } finally {
+      unmount();
+      harness.cleanup();
+    }
+  });
 });
