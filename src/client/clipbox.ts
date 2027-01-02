@@ -467,16 +467,17 @@ export function useClipbox({
           ),
       });
 
-      const commitMove = (moved: readonly ClipboxItemRef[]) => {
-        if (moved.length === 0) return undefined;
-        const drop = new Set(moved.map(clipboxItemKey));
+      const dropClipboxItems = (items: readonly ClipboxItemRef[]) => {
+        if (items.length === 0) return;
+        const drop = new Set(items.map(clipboxItemKey));
         commitRef.current((prev) => prev.filter((item) => !drop.has(clipboxItemKey(item))));
-        return moved
+      };
+      const removedPathsFor = (applied: readonly ClipboxItemRef[]) =>
+        applied
           .filter((s) => s.serverId === destServerId && parentDir(s.path) !== destDir)
           .map((s) => s.path);
-      };
-      const destDirsFor = (moved: readonly ClipboxItemRef[]) => [
-        ...moved.filter((s) => s.serverId === destServerId).map((s) => parentDir(s.path)),
+      const destDirsFor = (applied: readonly ClipboxItemRef[]) => [
+        ...applied.filter((s) => s.serverId === destServerId).map((s) => parentDir(s.path)),
         destDir,
       ];
 
@@ -488,10 +489,11 @@ export function useClipbox({
             ? `${verb} to ${destDir}`
             : `${verb} ${sources.length} items to ${destDir}`,
         );
+        dropClipboxItems(sources);
         const moved = res.value.movedSources ?? sources;
         await onApplied?.({
           dirs: mode === "move" ? destDirsFor(moved) : [destDir],
-          removedPaths: mode === "move" ? commitMove(moved) : undefined,
+          removedPaths: mode === "move" ? removedPathsFor(moved) : undefined,
           entries: res.value.entries,
         });
         return;
@@ -520,9 +522,10 @@ export function useClipbox({
         );
         movedSources = missing.filter((item): item is ClipboxItemRef => item !== null);
       }
+      dropClipboxItems(movedSources);
       await onApplied?.({
         dirs: mode === "move" ? destDirsFor(movedSources) : [destDir],
-        removedPaths: mode === "move" ? commitMove(movedSources) : undefined,
+        removedPaths: mode === "move" ? removedPathsFor(movedSources) : undefined,
       });
     },
   }));

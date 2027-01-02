@@ -889,6 +889,84 @@ describe("declarative workspace hooks & observers", () => {
     }
   });
 
+  test("clears clipbox after successful copy and move", async () => {
+    const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?path=%2Fhome");
+    harness.storageMap.set(
+      CLIPBOX_STORAGE_KEY,
+      JSON.stringify([{ serverId: "local", path: "/home/a.txt" }]),
+    );
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/servers") {
+        return Response.json({
+          servers: [{ id: "local", name: "Local", kind: "local", status: "connected" }],
+        });
+      }
+      if (url === "/api/searches") {
+        return Response.json({ searches: [], aiConfigured: false });
+      }
+      if (url.startsWith("/api/columns?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        const extras =
+          path === "/home"
+            ? [
+                makeEntry("/home/a.txt", { size: 100 }),
+                makeEntry("/home/b.txt"),
+                makeEntry("/home/docs", { kind: "dir" }),
+              ]
+            : [];
+        return Response.json(columnsPayload(path, extras));
+      }
+      if (url.startsWith("/api/ls?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        return Response.json(makeDir(path, []));
+      }
+      if (url === "/api/favorites") {
+        return Response.json({ favorites: [] });
+      }
+      if (url.startsWith("/api/stat?")) {
+        const path = new URL(url, "http://127.0.0.1").searchParams.get("path") || "/";
+        return Response.json(makeEntry(path));
+      }
+      if (url === "/api/transfer") {
+        const body = JSON.parse(String(init?.body)) as {
+          mode: string;
+          sources: { serverId: string; path: string }[];
+        };
+        return Response.json(
+          body.mode === "move" ? { entries: [], movedSources: body.sources } : { entries: [] },
+        );
+      }
+      return Response.json({ error: `Unhandled ${url}` }, { status: 404 });
+    }) as typeof fetch;
+
+    const unmount = await harness.mount();
+    try {
+      await expect.poll(() => harness.ws.nav.activePath, { timeout: 1000 }).toBe("/home");
+      await expect.poll(() => harness.ws.clipbox.items.length, { timeout: 1000 }).toBe(1);
+
+      await harness.run(() =>
+        harness.ws.clipbox.actions.applyClipbox("copy", "local", "/home/docs"),
+      );
+      expect(harness.ws.clipbox.items).toEqual([]);
+      expect(harness.storageMap.has(CLIPBOX_STORAGE_KEY)).toBe(false);
+
+      harness.sync(() =>
+        harness.ws.clipbox.actions.toggleClipbox("local", [makeEntry("/home/b.txt")], true),
+      );
+      expect(harness.ws.clipbox.items.map((item) => item.path)).toEqual(["/home/b.txt"]);
+      await harness.run(() =>
+        harness.ws.clipbox.actions.applyClipbox("move", "local", "/home/docs"),
+      );
+      expect(harness.ws.clipbox.items).toEqual([]);
+      expect(harness.storageMap.has(CLIPBOX_STORAGE_KEY)).toBe(false);
+    } finally {
+      await unmount();
+      harness.cleanup();
+    }
+  });
+
   test("preserves defaultPath across failed connect retry, isolates stale server mutations, aborts connect on switch, and handles popstate", async () => {
     const harness = setupWorkspaceHarness("http://127.0.0.1:10101/?server=nas");
     harness.storageMap.set(
